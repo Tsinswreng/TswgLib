@@ -11,11 +11,15 @@ CT Ct = default;
 // 1. 當前分支不是 master；
 // 2. 有未提交的改動；
 // 3. 落後於已設定的上游分支。
+// 其中 _Tswg、_Note 這類嵌套的獨立倉庫（gitlink）算別人的事，不計入父庫的未提交改動。
 // 每個倉庫各自開一個 Repository，工作丟到執行緒池，最後用 Task.WhenAll 一次等齊。
 var Root = CsxDir();
 
-// 只取目錄；同層的 Sync.csx 這類檔案不參與檢查。排序只是為了輸出穩定。
-var Dirs = LsDir(Root).OrderBy(D => D.Value, StringComparer.Ordinal).ToArray();
+// 只取目錄，並跳過 .git 這類隱藏目錄；同層的 Sync.csx 這類檔案也不參與檢查。排序只是為了輸出穩定。
+var Dirs = LsDir(Root)
+	.Where(D => !BaseName(D).Value.StartsWith('.'))
+	.OrderBy(D => D.Value, StringComparer.Ordinal)
+	.ToArray();
 
 var Tasks = Dirs.Select(Dir => Task.Run(() => InspectRepo(Dir), Ct)).ToArray();
 var States = await Task.WhenAll(Tasks);
@@ -38,14 +42,24 @@ RepoState InspectRepo(Pth Dir){
 		var IsDetached = Repo.Info.IsHeadDetached;
 		var Branch = IsDetached ? "(detached)" : Head.FriendlyName;
 
+		// 索引中以 gitlink 記錄的嵌套倉庫屬於獨立倉庫，父庫不為它的狀態負責，先收集起來備查。
+		// 索引路徑固定用正斜線，status 條目用原生分隔符，比對前先統一。
+		var GitLinks = Repo.Index
+			.Where(I => I.Mode == Mode.GitLink)
+			.Select(I => I.Path.Replace('\\', '/'))
+			.ToHashSet(StringComparer.Ordinal);
+
 		// 未提交改動按路徑去重，避免同一個 rename 在索引與工作區各算一次；
-		// 略過被忽略與未變動的條目，否則 bin、obj 之類會把結果全部染紅。
+		// 略過被忽略與未變動的條目，否則 bin、obj 之類會把結果全部染紅；
+		// 再剔掉嵌套倉庫本身，理由同上。
+		var WorkDir = Repo.Info.WorkingDirectory;
 		var Status = Repo.RetrieveStatus(new StatusOptions{
 			IncludeUntracked = true,
 			RecurseUntrackedDirs = true,
 		});
 		var Changed = Status
 			.Where(E => E.State != FileStatus.Unaltered && (E.State & FileStatus.Ignored) == 0)
+			.Where(E => !GitLinks.Contains(E.FilePath.Replace('\\', '/')) && !IsNestedRepo(WorkDir, E))
 			.Select(E => E.FilePath)
 			.Distinct(StringComparer.Ordinal)
 			.Count();
@@ -63,6 +77,17 @@ RepoState InspectRepo(Pth Dir){
 	catch(Exception Ex){
 		return new(Name, true, "", false, null, null, 0, Ex.Message);
 	}
+}
+
+/// 判斷一條未跟蹤記錄是否就是某個獨立倉庫的根目錄。
+/// 這種目錄屬於嵌套倉庫，不應算成父庫的改動。.git 可能是目錄，也可能是 worktree 用的檔案。
+bool IsNestedRepo(string WorkDir, StatusEntry Entry){
+	if((Entry.State & FileStatus.NewInWorkdir) == 0){
+		return false;
+	}
+	var Dir = Path.Combine(WorkDir, Entry.FilePath);
+	return Directory.Exists(Dir)
+		&& (Directory.Exists(Path.Combine(Dir, ".git")) || File.Exists(Path.Combine(Dir, ".git")));
 }
 
 /// 把檢查結果依三類問題分節印出，最後給一行總結。
@@ -108,7 +133,7 @@ void PrintReport(Pth Root, RepoState[] States){
 	}else{
 		Echo($"共 {Attention} 個倉庫需要注意。");
 	}
-	Echo("註：落後判斷基於本地遠端追蹤引用，本次沒有執行 fetch，結果反映最後一次 fetch 的情況。");
+	Echo("註：落後判斷基於本地遠端追蹤引用，本次沒有執行 fetch；嵌套的獨立倉庫（gitlink）不計入未提交改動。");
 }
 
 /// 印出一個分節；沒有內容時整節略過，避免輸出大量空標題。
