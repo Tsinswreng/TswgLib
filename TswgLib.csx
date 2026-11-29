@@ -66,6 +66,37 @@ switch(Cmd){
 		break;
 }
 
+// ── 併行 ────────────────────────────────────────────────────
+
+// 併行上限：CPU 數，但夾在 2..8。TswgLib 只有二十幾個倉庫，
+// 開到 CPU 數以上不會更快，反而讓 git archive／tar 互相搶磁碟與網路。
+static int BoundedDegree(){
+	return Math.Clamp(Environment.ProcessorCount, 2, 8);
+}
+
+// 有界併行 map：結果按輸入順序放回，呼叫方可以照原順序輸出。
+// 只提供這一套併行 helper，不在別處另開 SemaphoreSlim 或無上限 Task.Run。
+static async Task<TOut[]> MapBounded<TIn, TOut>(
+	IEnumerable<TIn> Items,
+	Func<TIn, CT, Task<TOut>> Body,
+	CT Ct
+){
+	var Source = Items.ToArray();
+	var Results = new TOut[Source.Length];
+	var Options = new ParallelOptions{
+		MaxDegreeOfParallelism = BoundedDegree(),
+		CancellationToken = Ct,
+	};
+	await Parallel.ForEachAsync(
+		Enumerable.Range(0, Source.Length),
+		Options,
+		async (Index, Token) => {
+			Results[Index] = await Body(Source[Index], Token);
+		}
+	);
+	return Results;
+}
+
 // ── 命令實現 ────────────────────────────────────────────────
 
 // 逐個庫倉檢查，報告分成「分支 / 未提交改動 / 落後 / 讀取失敗 / 非倉庫」五節。
@@ -78,10 +109,13 @@ static async Task DoCheck(IList<string> A, CT Ct){
 	var ReportOnly = Opts.ContainsKey("report-only");
 	var Dirs = CheckDirs(Only);
 
-	// 每個倉庫各自開 Repository，狀態掃描是同步 IO，丟到執行緒池並行；
+	// 每個倉庫各自開 Repository，狀態掃描是同步 IO，交給有界 helper；
 	// ReadRepo 自己吞掉單一倉庫的例外，個別損壞不會中斷整輪檢查。
-	var Tasks = Dirs.Select(D => Task.Run(() => ReadRepo(D.Dir, false), Ct)).ToArray();
-	var Infos = await Task.WhenAll(Tasks);
+	var Infos = await MapBounded(
+		Dirs,
+		(D, Token) => Task.FromResult(ReadRepo(D.Dir, false)),
+		Ct
+	);
 	PrintCheckReport(CsxDir(), Infos, ReportOnly);
 }
 
@@ -938,22 +972,50 @@ static List<(string Name, Pth Dir)> CheckDirs(string? Only){
 }
 
 static async Task<Dictionary<string, LibEntry>> CollectLibs(CT Ct){
+	// 先按目錄名排序，再併行讀；結果照輸入順序放回，字典插入順序才穩定。
+	var Dirs = LibDirs()
+		.OrderBy(X => X.Name, StringComparer.Ordinal)
+		.ToArray();
+	var Results = await MapBounded(
+		Dirs,
+		(D, Token) => Task.FromResult(CollectOneLib(D)),
+		Ct
+	);
 	var Ans = new Dictionary<string, LibEntry>(StringComparer.Ordinal);
-	foreach(var (Name, Dir) in LibDirs()){
-		var Info = ReadRepo(Dir, false);
-		if(!Info.IsRepo || Info.Error != null){
+	foreach(var Result in Results){
+		if(Result.Entry != null){
+			Ans[Result.Name] = Result.Entry;
 			continue;
 		}
-		Ans[Name] = new LibEntry{
+		// 單一庫讀不出來不讓整批崩掉；記到 stderr，stdout 的清單仍是純 JSON。
+		if(Result.Error != null){
+			Console.Error.WriteLine($"{Result.Name} 讀取失敗，略過：{Result.Error}");
+		}
+	}
+	return Ans;
+}
+
+// 讀一個庫的版本資訊與套件清單；例外收在回傳值裡，交給 CollectLibs 彙總。
+static (string Name, LibEntry? Entry, string? Error) CollectOneLib((string Name, Pth Dir) D){
+	try{
+		var Info = ReadRepo(D.Dir, false);
+		if(!Info.IsRepo){
+			return (D.Name, null, null);
+		}
+		if(Info.Error != null){
+			return (D.Name, null, Info.Error);
+		}
+		return (D.Name, new LibEntry{
 			GitUrl = Info.GitUrl,
 			Branch = Info.Branch,
 			Commit = Info.Commit,
 			Tag = Info.Tag == "" ? null : Info.Tag,
 			Dirty = Info.Dirty,
-			Packages = ReadPackages(Dir),
-		};
+			Packages = ReadPackages(D.Dir),
+		}, null);
+	}catch(Exception Ex){
+		return (D.Name, null, Ex.Message);
 	}
-	return Ans;
 }
 
 // 一個庫倉可能含多個套件（如 CsErr 下有 CsErr 與 CsErr.Results），故列成數組。
