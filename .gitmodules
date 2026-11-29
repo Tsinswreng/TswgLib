@@ -1,0 +1,108 @@
+[submodule "Avln.Dsl"]
+	path = Avln.Dsl
+	url = https://github.com/Tsinswreng/Avln.Dsl
+	branch = master
+[submodule "Avln.Grid"]
+	path = Avln.Grid
+	url = https://github.com/Tsinswreng/Avln.Grid
+	branch = master
+[submodule "Avln.Navi"]
+	path = Avln.Navi
+	url = https://github.com/Tsinswreng/Tsinswreng.Avln.Navi
+	branch = master
+[submodule "Avln.StrokeText"]
+	path = Avln.StrokeText
+	url = https://github.com/Tsinswreng/Avln.StrokeText
+	branch = master
+[submodule "CsCfg"]
+	path = CsCfg
+	url = https://github.com/Tsinswreng/CsCfg
+	branch = master
+[submodule "CsCore"]
+	path = CsCore
+	url = https://github.com/Tsinswreng/CsCore
+	branch = master
+[submodule "CsCtx"]
+	path = CsCtx
+	url = https://github.com/Tsinswreng/CsCtx
+	branch = master
+[submodule "CsEntity"]
+	path = CsEntity
+	url = https://github.com/Tsinswreng/CsEntity
+	branch = master
+[submodule "CsErr"]
+	path = CsErr
+	url = https://github.com/Tsinswreng/CsErr
+	branch = master
+[submodule "CsI18n"]
+	path = CsI18n
+	url = https://github.com/Tsinswreng/Tsinswreng.CsI18n
+	branch = master
+[submodule "CsInterop"]
+	path = CsInterop
+	url = https://github.com/Tsinswreng/CsInterop
+	branch = master
+[submodule "CsJson"]
+	path = CsJson
+	url = https://github.com/Tsinswreng/CsJson
+	branch = master
+[submodule "CsKeyNode"]
+	path = CsKeyNode
+	url = https://github.com/Tsinswreng/CsKeyNode
+	branch = master
+[submodule "CsLog"]
+	path = CsLog
+	url = https://github.com/Tsinswreng/Tsinswreng.CsLog
+	branch = master
+[submodule "CsLua"]
+	path = CsLua
+	url = https://github.com/Tsinswreng/Tsinswreng.CsLua
+	branch = master
+[submodule "CsPage"]
+	path = CsPage
+	url = https://github.com/Tsinswreng/CsPage
+	branch = master
+[submodule "CsRefl"]
+	path = CsRefl
+	url = https://github.com/Tsinswreng/CsRefl
+	branch = master
+[submodule "CsRingBuffer"]
+	path = CsRingBuffer
+	url = https://github.com/Tsinswreng/CsRingBuffer
+	branch = master
+[submodule "CsSh"]
+	path = CsSh
+	url = https://github.com/Tsinswreng/CsSh
+	branch = master
+[submodule "CsSql"]
+	path = CsSql
+	url = https://github.com/Tsinswreng/SqlHelper
+	branch = master
+[submodule "CsSrcGenTools"]
+	path = CsSrcGenTools
+	url = https://github.com/Tsinswreng/CsSrcGenTools
+	branch = master
+[submodule "CsTempus"]
+	path = CsTempus
+	url = https://github.com/Tsinswreng/Tsinswreng.CsTempus
+	branch = master
+[submodule "CsTextWithBlob"]
+	path = CsTextWithBlob
+	url = https://github.com/Tsinswreng/Tsinswreng.CsTextWithBlob
+	branch = master
+[submodule "CsTools"]
+	path = CsTools
+	url = https://github.com/Tsinswreng/CsTools
+	branch = master
+[submodule "CsTreeTest"]
+	path = CsTreeTest
+	url = https://github.com/Tsinswreng/CsTreeTest
+	branch = master
+[submodule "CsU128Id"]
+	path = CsU128Id
+	url = https://github.com/Tsinswreng/CsU128Id
+	branch = master
+[submodule "Jsonr"]
+	path = Jsonr
+	url = https://github.com/Tsinswreng/Jsonr
+	branch = master
