@@ -146,9 +146,13 @@ static async Task DoArchive(IList<string> A, CT Ct){
 	var Libs = await CollectLibs(Ct);
 	var Root = (Pth)Out;
 	await Mkdir(Root, Ct);
-	foreach(var (Name, Dir) in LibDirs()){
-		await ExportRepo(Dir, Root/"TswgLib"/Name, Ct);
-	}
+	// 先建好共同的 TswgLib 父目錄，避免多個 ExportRepo 同時 Mkdir 同一個父層。
+	await Mkdir(Root/"TswgLib", Ct);
+	var Items = LibDirs()
+		.OrderBy(X => X.Name, StringComparer.Ordinal)
+		.Select(X => (Name: X.Name, Repo: X.Dir, Dest: Root/"TswgLib"/X.Name))
+		.ToArray();
+	await ExportReposBounded(Items, Ct);
 	await WriteManifest(Root/"manifest.json", Libs, Ct, GeneratedAt);
 	Echo($"已輸出 TswgLib 源碼到 {Root}/TswgLib（{Libs.Count} 個庫）");
 }
@@ -182,16 +186,10 @@ static async Task DoBundle(IList<string> A, CT Ct){
 	}
 	if(!SkipCheck){
 		AssertRepoUsable(ProductName, ProductRepo);
-		foreach(var (Name, Dir) in LibDirs()){
-			var Info = ReadRepo(Dir, false);
-			if(!Info.IsRepo){
-				continue;
-			}
-			if(Info.Error != null){
-				throw new InvalidOperationException($"{Name} 讀取失敗：{Info.Error}");
-			}
-			AssertRepoUsable(Name, Info);
-		}
+		var LibDirsSorted = LibDirs()
+			.OrderBy(X => X.Name, StringComparer.Ordinal)
+			.ToArray();
+		await AssertLibsUsable(LibDirsSorted, Ct);
 	}
 
 	var GeneratedAt = MkIsoTime(DateTimeOffset.Now);
@@ -204,10 +202,14 @@ static async Task DoBundle(IList<string> A, CT Ct){
 	var Stage = Out/("_stage-"+Stamp);
 	await Mkdir(Stage, Ct);
 	try{
-		await ExportRepo(Product, Stage/ProductName, Ct);
-		foreach(var (Name, Dir) in LibDirs()){
-			await ExportRepo(Dir, Stage/"TswgLib"/Name, Ct);
-		}
+		await Mkdir(Stage/"TswgLib", Ct);
+		var Exports = new List<(string Name, Pth Repo, Pth Dest)>{
+			(ProductName, Product, Stage/ProductName),
+		};
+		Exports.AddRange(LibDirs()
+			.OrderBy(X => X.Name, StringComparer.Ordinal)
+			.Select(X => (Name: X.Name, Repo: X.Dir, Dest: Stage/"TswgLib"/X.Name)));
+		await ExportReposBounded(Exports, Ct);
 		var ManifestPath = Stage/"manifest.json";
 		await WriteManifest(ManifestPath, Libs, Ct, GeneratedAt, ProductName, ProductRepo, SemVer);
 
