@@ -1,9 +1,11 @@
 #r "nuget: Tsinswreng.CsSh, 0.3.0-alpha"
+#r "nuget: LibGit2Sharp, 0.32.0"
 #nullable enable
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using LibGit2Sharp;
 using Tsinswreng.CsSh;
 using static Tsinswreng.CsSh.ShGlobal;
 using CT = System.Threading.CancellationToken;
@@ -15,17 +17,22 @@ using CT = System.Threading.CancellationToken;
 // 本腳本只管 TswgLib 本身與「產品倉 + TswgLib」的合成，不碰任何遠端倉庫的寫操作。
 //
 // 用法（在本目錄或任何目錄執行都一樣，路徑以腳本所在目錄為準）：
-//   dotnet-script manage.csx -- Check
-//   dotnet-script manage.csx -- VerInfo --out <檔案>
-//   dotnet-script manage.csx -- Archive --out <目錄>
-//   dotnet-script manage.csx -- Bundle --product <產品倉根目錄> --out <目錄> [--semver 0.1.0] [--skip-check]
+//   dotnet-script TswgLib.csx -- Check [--lib <庫目錄名>] [--report-only]
+//   dotnet-script TswgLib.csx -- VerInfo --out <檔案>
+//   dotnet-script TswgLib.csx -- Archive --out <目錄>
+//   dotnet-script TswgLib.csx -- Bundle --product <產品倉根目錄> --out <目錄> [--semver 0.1.0] [--skip-check]
 //
 // 各命令的產物：
-//   Check    只檢查，不寫檔。列出每個庫倉的分支、是否乾淨、是否已推送。
+//   Check    只檢查，不寫檔。分節列出分支、未提交改動、落後、讀取失敗與非倉庫目錄；
+//            有任何「髒 / 沒有上游 / 領先上游」就以退出碼 1 結束，當發版閘門用。
 //   VerInfo  寫一份只有 TswgLib 的版本清單 JSON。
 //   Archive  輸出 <out>/TswgLib/<庫目錄>/... 與 <out>/manifest.json，不壓縮。
 //   Bundle   輸出 <out>/<產品名>-<版本>-src.tar.gz 與同名 .manifest.json。
 //            壓縮包內是 <產品名>/、TswgLib/<庫目錄>/ 與 manifest.json，不含任何 .git。
+//
+// 倉庫資訊一律經 LibGit2Sharp 讀取，不再靠解析 git 命令的輸出：
+// 文字輸出會隨 git 版本與 locale 變，而我們要的分支、上游、領先/落後、標籤
+// 在 LibGit2Sharp 裡都有結構化 API，錯誤也只在單一倉庫裡爆，不影響其他倉庫。
 
 CT Ct = default;
 
@@ -54,42 +61,21 @@ switch(Cmd){
 
 // ── 命令實現 ────────────────────────────────────────────────
 
-// 逐個庫倉檢查：是不是 git 倉庫、有沒有遠端分支、有沒有未提交改動、有沒有未推送的提交。
-// 有任何一項不合格就以退出碼 1 結束，方便發版前當閘門用。
+// 逐個庫倉檢查，報告分成「分支 / 未提交改動 / 落後 / 讀取失敗 / 非倉庫」五節。
+// 閘門只看三件事：有未提交改動、沒有上游分支、領先上游；
+// 只落後或只在非 master 分支不算不合格，因為那不影響這次提交能不能被別人取到。
+// --report-only 只印報告、不設退出碼，等於原本 Sync.csx 的用法。
 static async Task DoCheck(IList<string> A, CT Ct){
 	var Opts = ParseOpts(A);
 	var Only = Opts.TryGetValue("lib", out var L) ? L : null;
-	var Bad = 0;
-	foreach(var (Name, Dir) in LibDirs()){
-		if(Only != null && Name != Only){
-			continue;
-		}
-		var Info = await ReadRepo(Dir, Ct);
-		if(Info == null){
-			Echo($"{Name}: 不是 git 倉庫，跳過。");
-			continue;
-		}
-		var Marks = new List<string>();
-		if(!Info.HasUpstream){
-			Marks.Add("無遠端分支");
-		}
-		if(Info.Dirty){
-			Marks.Add("有未提交改動");
-		}
-		if(Info.Ahead > 0){
-			Marks.Add($"領先遠端 {Info.Ahead} 個提交");
-		}
-		if(Marks.Count == 0){
-			Echo($"{Name}: OK  {Info.Branch}  {Info.Commit[..Math.Min(7, Info.Commit.Length)]}");
-		}else{
-			Bad++;
-			Echo($"{Name}: {string.Join("、", Marks)}");
-		}
-	}
-	if(Bad > 0){
-		Echo($"{Bad} 個庫倉不合格。");
-		Environment.ExitCode = 1;
-	}
+	var ReportOnly = Opts.ContainsKey("report-only");
+	var Dirs = CheckDirs(Only);
+
+	// 每個倉庫各自開 Repository，狀態掃描是同步 IO，丟到執行緒池並行；
+	// ReadRepo 自己吞掉單一倉庫的例外，個別損壞不會中斷整輪檢查。
+	var Tasks = Dirs.Select(D => Task.Run(() => ReadRepo(D.Dir, false), Ct)).ToArray();
+	var Infos = await Task.WhenAll(Tasks);
+	PrintCheckReport(CsxDir(), Infos, ReportOnly);
 }
 
 // 寫一份只有 TswgLib 的版本清單。
@@ -138,16 +124,24 @@ static async Task DoBundle(IList<string> A, CT Ct){
 	if(!IsDir(Product)){
 		throw new DirectoryNotFoundException($"產品倉目錄不存在：{Product}");
 	}
-	var ProductRepo = await ReadRepo(Product, Ct);
-	if(ProductRepo == null){
+	// 產品路徑可能只是產品倉裡的一個子目錄（本模板就是這種佈局），
+	// 所以允許 LibGit2Sharp 向上尋找倉庫，這與原本 `git -C <子目錄>` 的向上尋找行為一致。
+	var ProductRepo = ReadRepo(Product, true);
+	if(!ProductRepo.IsRepo){
 		throw new InvalidOperationException($"產品倉不是 git 倉庫：{Product}");
+	}
+	if(ProductRepo.Error != null){
+		throw new InvalidOperationException($"產品倉讀取失敗：{ProductRepo.Error}");
 	}
 	if(!SkipCheck){
 		AssertRepoUsable(ProductName, ProductRepo);
 		foreach(var (Name, Dir) in LibDirs()){
-			var Info = await ReadRepo(Dir, Ct);
-			if(Info == null){
+			var Info = ReadRepo(Dir, false);
+			if(!Info.IsRepo){
 				continue;
+			}
+			if(Info.Error != null){
+				throw new InvalidOperationException($"{Name} 讀取失敗：{Info.Error}");
 			}
 			AssertRepoUsable(Name, Info);
 		}
@@ -187,39 +181,126 @@ static async Task DoBundle(IList<string> A, CT Ct){
 
 // ── 倉庫資訊 ────────────────────────────────────────────────
 
+// 一個倉庫的快照。IsRepo 為 false 表示目錄不是倉庫；
+// Error 非空表示打開或讀取時出錯，此時其餘欄位可能只填了一部分。
 sealed class RepoInfo{
+	public string Name = "";
 	public string Dir = "";
+	public bool IsRepo;
+	public string? Error;
 	public string GitUrl = "";
 	public string Branch = "";
+	public bool IsDetached;
 	public string Commit = "";
 	public string Tag = "";
 	public bool Dirty;
+	public int ChangedFileCount;
 	public bool HasUpstream;
+	public string? Upstream;
 	public int Ahead;
+	public int? Behind;
 }
 
-// 讀取一個倉庫的來源與狀態；不是 git 倉庫時回傳 null。
-static async Task<RepoInfo?> ReadRepo(Pth Dir, CT Ct){
-	var Top = await Git(Dir, ["rev-parse", "--show-toplevel"], Ct);
-	if(Top.Code != 0){
-		return null;
+// 讀取一個倉庫的來源與狀態。
+// AllowDiscover 為 true 時允許往上找倉庫根（產品路徑可能只是倉庫裡的一個子目錄）；
+// 為 false 時只認目錄自己帶 .git 的情況，避免把 TswgLib 的子目錄誤認成外層倉庫。
+static RepoInfo ReadRepo(Pth Dir, bool AllowDiscover){
+	var Info = new RepoInfo{
+		Name = BaseName(Dir).ToString(),
+		Dir = (string)Dir,
+	};
+	var OpenPath = (string)Dir;
+	if(AllowDiscover){
+		var Discovered = Repository.Discover(OpenPath);
+		if(Discovered == null){
+			return Info;
+		}
+		OpenPath = Discovered;
+	}else if(!IsRepoRoot(Dir)){
+		return Info;
 	}
-	var Info = new RepoInfo{Dir = (string)Dir};
-	Info.GitUrl = NormalizeGitUrl((await Git(Dir, ["remote", "get-url", "origin"], Ct)).Out);
-	Info.Commit = (await Git(Dir, ["rev-parse", "HEAD"], Ct)).Out;
-	var Branch = (await Git(Dir, ["rev-parse", "--abbrev-ref", "HEAD"], Ct)).Out;
-	Info.Branch = Branch == "HEAD" ? "" : Branch;
-	var Tag = await Git(Dir, ["describe", "--tags", "--exact-match"], Ct);
-	Info.Tag = Tag.Code == 0 ? Tag.Out : "";
-	var Status = await Git(Dir, ["status", "--porcelain"], Ct);
-	Info.Dirty = Status.Out.Length > 0;
-	var Upstream = await Git(Dir, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], Ct);
-	Info.HasUpstream = Upstream.Code == 0 && Upstream.Out.Length > 0;
-	if(Info.HasUpstream){
-		var Ahead = await Git(Dir, ["rev-list", "--count", "@{u}..HEAD"], Ct);
-		Info.Ahead = int.TryParse(Ahead.Out, out var N) ? N : 0;
+
+	// 能走到這裡就代表「這裡應該是個倉庫」；即使打開失敗也記成讀取失敗，
+	// 而不是誤報成「不是 git 倉庫」。
+	Info.IsRepo = true;
+	try{
+		using var Repo = new Repository(OpenPath);
+		var Head = Repo.Head;
+		var Tip = Head.Tip;
+
+		Info.IsDetached = Repo.Info.IsHeadDetached;
+		// 分離頭部沒有分支名，清單裡留空；分支名只在有實際分支時才有意義。
+		Info.Branch = Info.IsDetached || Tip == null ? "" : Head.FriendlyName;
+		Info.Commit = Tip?.Sha ?? "";
+		var Origin = Repo.Network.Remotes.FirstOrDefault(X => X.Name == "origin");
+		Info.GitUrl = NormalizeGitUrl(Origin?.Url ?? "");
+		Info.Tag = FindHeadTag(Repo);
+
+		// 未提交改動的判定沿用 Sync.csx：索引裡的 gitlink 與工作區中的嵌套倉庫
+		// 都是別人的倉庫，父庫不為它們的狀態負責。
+		var WorkDir = Repo.Info.WorkingDirectory;
+		if(WorkDir != null){
+			Info.ChangedFileCount = CountChangedFiles(Repo, WorkDir);
+			Info.Dirty = Info.ChangedFileCount > 0;
+		}
+
+		// 上游資訊取自本地的遠端追蹤引用。腳本不連網，所以「落後」是相對上次 fetch 的結果。
+		if(!Info.IsDetached && Head.IsTracking && Head.TrackedBranch != null){
+			Info.HasUpstream = true;
+			Info.Upstream = Head.TrackedBranch.FriendlyName;
+			var Details = Head.TrackingDetails;
+			Info.Ahead = Details.AheadBy ?? 0;
+			Info.Behind = Details.BehindBy;
+		}
+	}catch(Exception Ex){
+		Info.Error = Ex.Message;
 	}
 	return Info;
+}
+
+// HEAD 上的標籤；多個標籤指向同一提交時按名稱排序取第一個，讓清單可重現。
+// PeeledTarget 對 annotated tag 也會解析到提交，故不必區分輕量標籤與附註標籤。
+static string FindHeadTag(Repository Repo){
+	var Sha = Repo.Head.Tip?.Sha;
+	if(Sha == null){
+		return "";
+	}
+	var Tag = Repo.Tags
+		.Where(X => X.PeeledTarget?.Sha == Sha)
+		.OrderBy(X => X.FriendlyName, StringComparer.Ordinal)
+		.FirstOrDefault();
+	return Tag?.FriendlyName ?? "";
+}
+
+// 未提交改動的檔案數。同一路徑只算一次（rename 可能在索引與工作區各出現一條），
+// 被忽略的條目不算（否則 bin、obj 會把結果全部染紅），
+// 再剔掉索引中的 gitlink 與工作區中的嵌套倉庫。
+static int CountChangedFiles(Repository Repo, string WorkDir){
+	var GitLinks = Repo.Index
+		.Where(I => I.Mode == Mode.GitLink)
+		.Select(I => I.Path.Replace('\\', '/'))
+		.ToHashSet(StringComparer.Ordinal);
+	var Status = Repo.RetrieveStatus(new StatusOptions{
+		IncludeUntracked = true,
+		RecurseUntrackedDirs = true,
+	});
+	return Status
+		.Where(E => E.State != FileStatus.Unaltered && (E.State & FileStatus.Ignored) == 0)
+		.Where(E => !GitLinks.Contains(E.FilePath.Replace('\\', '/')) && !IsNestedRepo(WorkDir, E))
+		.Select(E => E.FilePath)
+		.Distinct(StringComparer.Ordinal)
+		.Count();
+}
+
+// 判斷一條未跟蹤記錄是否就是某個獨立倉庫的根目錄。
+// 這種目錄屬於嵌套倉庫，不應算成父庫的改動。.git 可能是目錄，也可能是 worktree 用的檔案。
+static bool IsNestedRepo(string WorkDir, StatusEntry Entry){
+	if((Entry.State & FileStatus.NewInWorkdir) == 0){
+		return false;
+	}
+	var Dir = Path.Combine(WorkDir, Entry.FilePath);
+	return Directory.Exists(Dir)
+		&& (Directory.Exists(Path.Combine(Dir, ".git")) || File.Exists(Path.Combine(Dir, ".git")));
 }
 
 // 發版前的閘門：髒或沒推送就讓整次發版失敗。
@@ -235,13 +316,39 @@ static void AssertRepoUsable(string Name, RepoInfo Info){
 	}
 }
 
+// 目錄自己是不是倉庫根（.git 可為目錄或 worktree 用的檔案）。
+// 不用 Repository.Discover，否則 TswgLib 下一個普通子目錄會被外層 TswgLib 倉庫認領。
+static bool IsRepoRoot(Pth Dir){
+	return IsDir(Dir/".git") || IsFile(Dir/".git");
+}
+
 // TswgLib 下的子目錄清單（只取有 .git 的）。
 static List<(string Name, Pth Dir)> LibDirs(){
 	var Ans = new List<(string, Pth)>();
-	foreach(var D in LsDir(CsxDir()).OrderBy(X => X.ToString(), StringComparer.Ordinal)){
-		if(IsDir(D/".git") || IsFile(D/".git")){
-			Ans.Add((BaseName(D).ToString(), D));
+	foreach(var (Name, Dir) in CheckDirs(null)){
+		if(IsRepoRoot(Dir)){
+			Ans.Add((Name, Dir));
 		}
+	}
+	return Ans;
+}
+
+// Check 要看的目錄：TswgLib 下的第一層子目錄，跳過隱藏目錄與檔案。
+// 非倉庫也列進來，報告裡才看得到「這裡放著的東西沒被版控」。
+static List<(string Name, Pth Dir)> CheckDirs(string? Only){
+	var Ans = new List<(string, Pth)>();
+	foreach(var D in LsDir(CsxDir()).OrderBy(X => X.ToString(), StringComparer.Ordinal)){
+		var Name = BaseName(D).ToString();
+		if(Name.StartsWith('.')){
+			continue;
+		}
+		if(Only != null && Name != Only){
+			continue;
+		}
+		Ans.Add((Name, D));
+	}
+	if(Only != null && Ans.Count == 0){
+		throw new ArgumentException($"找不到庫目錄：{Only}");
 	}
 	return Ans;
 }
@@ -249,8 +356,8 @@ static List<(string Name, Pth Dir)> LibDirs(){
 static async Task<Dictionary<string, LibEntry>> CollectLibs(string BuildAt, CT Ct){
 	var Ans = new Dictionary<string, LibEntry>(StringComparer.Ordinal);
 	foreach(var (Name, Dir) in LibDirs()){
-		var Info = await ReadRepo(Dir, Ct);
-		if(Info == null){
+		var Info = ReadRepo(Dir, false);
+		if(!Info.IsRepo || Info.Error != null){
 			continue;
 		}
 		Ans[Name] = new LibEntry{
@@ -298,6 +405,81 @@ static IEnumerable<string> EnumerateFiles(Pth Root, string Pattern){
 		}
 		yield return F;
 	}
+}
+
+// ── 檢查報告 ────────────────────────────────────────────────
+
+// 把檢查結果依問題分節印出；沒有內容的分節整節略過，避免輸出大量空標題。
+static void PrintCheckReport(Pth Root, RepoInfo[] States, bool ReportOnly){
+	var Repos = States.Where(S => S.IsRepo && S.Error == null).ToArray();
+	var NotRepos = States.Where(S => !S.IsRepo).ToArray();
+	var Failed = States.Where(S => S.Error != null).ToArray();
+
+	Echo($"根目錄 {Root}");
+	Echo($"共 {States.Length} 個目錄，其中 {Repos.Length} 個是 git 倉庫");
+	Echo("");
+
+	// 非 master、分離頭部、沒有上游都放在同一節：對發版來說它們是同一類問題
+	// ——別人不知道該從哪個分支取這次提交。其中只有「沒有上游」會讓閘門失敗。
+	var BranchIssues = Repos
+		.Where(S => S.IsDetached || S.Branch != "master" || !S.HasUpstream)
+		.Select(S => S.IsDetached
+			? $"{S.Name}  頭部已分離" + (S.HasUpstream ? "" : "，未設定上游")
+			: $"{S.Name}  分支 {S.Branch}" + (S.HasUpstream ? "" : "，未設定上游"))
+		.ToArray();
+
+	// 只要有任何一條未提交的改動就算，包括未跟蹤的檔案。
+	var Dirty = Repos
+		.Where(S => S.ChangedFileCount > 0)
+		.Select(S => $"{S.Name}  {S.ChangedFileCount} 個檔案")
+		.ToArray();
+
+	// 落後提交數大於零才算；等於零或沒有上游（無法比較）都不列出。
+	var Behind = Repos
+		.Where(S => S.Behind is > 0)
+		.Select(S => $"{S.Name}  落後 {S.Behind} 個提交於 {S.Upstream}")
+		.ToArray();
+
+	// 領先上游同樣不影響別臺機器取到「已推送的部分」，
+	// 但這次要發的提交還沒推上去，所以它會讓閘門失敗，必須列出來讓人有線索。
+	var Ahead = Repos
+		.Where(S => S.Ahead > 0)
+		.Select(S => $"{S.Name}  領先 {S.Ahead} 個提交於 {S.Upstream}")
+		.ToArray();
+
+	PrintSection("分支不是 master（含 detached、未設定上游）", BranchIssues);
+	PrintSection("有未提交的改動", Dirty);
+	PrintSection("落後於上游", Behind);
+	PrintSection("領先上游", Ahead);
+	PrintSection("讀取失敗", Failed.Select(S => $"{S.Name}  {S.Error}").ToArray());
+	PrintSection("不是 git 倉庫", NotRepos.Select(S => S.Name).ToArray());
+
+	// 一個庫可能同時命中多類問題，不合格數按去重後的倉庫數算。
+	var GateFailures = Repos.Count(S => S.ChangedFileCount > 0 || !S.HasUpstream || S.Ahead > 0);
+	if(GateFailures == 0){
+		Echo("閘門：全部庫倉合格（沒有未提交改動、都有上游分支、都沒有領先上游）。");
+	}else{
+		Echo($"閘門：{GateFailures} 個庫倉不合格（有未提交改動 / 沒有上游分支 / 領先上游）。");
+		if(!ReportOnly){
+			Environment.ExitCode = 1;
+		}
+	}
+	if(ReportOnly){
+		Echo("--report-only：只印報告，不設定退出碼。");
+	}
+	Echo("註：落後判斷基於本地遠端追蹤引用，本次沒有 fetch；嵌套的獨立倉庫（gitlink）不計入未提交改動。");
+}
+
+// 印出一個分節；沒有內容時整節略過。
+static void PrintSection(string Title, string[] Lines){
+	if(Lines.Length == 0){
+		return;
+	}
+	Echo($"{Title} ({Lines.Length})");
+	foreach(var Line in Lines){
+		Echo("  " + Line);
+	}
+	Echo("");
 }
 
 // ── 輸出 ────────────────────────────────────────────────────
@@ -364,25 +546,23 @@ static string MkIsoTime(DateTimeOffset T){
 		: T.ToString("yyyy-MM-ddTHH:mm:ss.fffzzz");
 }
 
-// ── git 與 tar ─────────────────────────────────────────────
-
-// 執行 git 並取回 stdout；不因非零退出碼拋錯，交由呼叫方判斷。
-static async Task<(string Out, int Code)> Git(Pth Dir, IList<string> A, CT Ct){
-	var L = new List<string>{"-C", (string)Dir};
-	L.AddRange(A);
-	var R = await TryCmd("git", L).Text(Ct);
-	return (R.Stdout.Trim(), R.Exit.ExitCode);
-}
+// ── 導出 ────────────────────────────────────────────────────
 
 // 用 git archive 只導出被追蹤的文件；不含 .git，也不含未追蹤的文件。
+//
+// 這裡是全腳本唯一仍呼叫外部 git 的地方。原因是 git archive 會套用
+// .gitattributes 的 export-ignore 與 eol/working-tree-encoding 等過濾規則，
+// LibGit2Sharp 沒有等價 API；自己遍歷 index 再寫檔會漏掉這些規則，
+// 導出的源碼包就可能與 `git archive` 的結果不一致。
+// 只讀 HEAD，不產生任何寫入倉庫的操作。
 static async Task ExportRepo(Pth Repo, Pth Dest, CT Ct){
 	if(!IsDir(Dest)){
 		await Mkdir(Dest, Ct);
 	}
 	var Tar = (Pth)Path.Combine(Path.GetTempPath(), "tswg-arc-"+Guid.NewGuid().ToString("N")+".tar");
 	try{
-		var R = await Git(Repo, ["archive", "--format=tar", "-o", (string)Tar, "HEAD"], Ct);
-		if(R.Code != 0){
+		var R = await TryCmd("git", ["-C", (string)Repo, "archive", "--format=tar", "-o", (string)Tar, "HEAD"]).Out(Ct);
+		if(!R.IsSuccess){
 			throw new InvalidOperationException($"git archive 失敗：{Repo}");
 		}
 		var X = await TryCmd("tar", ["-xf", (string)Tar, "-C", (string)Dest]).Out(Ct);
@@ -433,8 +613,8 @@ static Dictionary<string, string> ParseOpts(IList<string> A){
 }
 
 static void PrintUsage(){
-	Console.Error.WriteLine("用法：dotnet-script manage.csx -- <命令> [參數]");
-	Console.Error.WriteLine("  Check   [--lib <庫目錄名>]");
+	Console.Error.WriteLine("用法：dotnet-script TswgLib.csx -- <命令> [參數]");
+	Console.Error.WriteLine("  Check   [--lib <庫目錄名>] [--report-only]");
 	Console.Error.WriteLine("  VerInfo [--out <檔案>]");
 	Console.Error.WriteLine("  Archive --out <目錄>");
 	Console.Error.WriteLine("  Bundle  --product <產品倉根目錄> --out <目錄> [--semver 0.1.0] [--skip-check]");
