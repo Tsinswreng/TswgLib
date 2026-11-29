@@ -17,15 +17,15 @@ using CT = System.Threading.CancellationToken;
 // 本腳本只管 TswgLib 本身與「產品倉 + TswgLib」的合成，不碰任何遠端倉庫的寫操作。
 //
 // 用法（在本目錄或任何目錄執行都一樣，路徑以腳本所在目錄為準）：
-//   dotnet-script TswgLib.csx -- Check [--lib <庫目錄名>] [--report-only]
-//   dotnet-script TswgLib.csx -- VerInfo --out <檔案>
-//   dotnet-script TswgLib.csx -- Archive --out <目錄>
-//   dotnet-script TswgLib.csx -- Bundle --product <產品倉根目錄> --out <目錄> [--semver 0.1.0] [--skip-check]
+//   dotnet-script TswgLib.csx Check [--lib <庫目錄名>] [--report-only]
+//   dotnet-script TswgLib.csx VerInfo [--out <檔案>]
+//   dotnet-script TswgLib.csx Archive --out <目錄>
+//   dotnet-script TswgLib.csx Bundle --product <產品倉根目錄> --out <目錄> [--semver 0.1.0] [--skip-check]
 //
 // 各命令的產物：
 //   Check    只檢查，不寫檔。分節列出分支、未提交改動、落後、讀取失敗與非倉庫目錄；
 //            有任何「髒 / 沒有上游 / 領先上游」就以退出碼 1 結束，當發版閘門用。
-//   VerInfo  寫一份只有 TswgLib 的版本清單 JSON。
+//   VerInfo  不給 --out 時把清單 JSON 印到 stdout（不寫檔）；給 --out 才寫檔。
 //   Archive  輸出 <out>/TswgLib/<庫目錄>/... 與 <out>/manifest.json，不壓縮。
 //   Bundle   輸出 <out>/<產品名>-<版本>-src.tar.gz 與同名 .manifest.json。
 //            壓縮包內是 <產品名>/、TswgLib/<庫目錄>/ 與 manifest.json，不含任何 .git。
@@ -79,13 +79,19 @@ static async Task DoCheck(IList<string> A, CT Ct){
 }
 
 // 寫一份只有 TswgLib 的版本清單。
+// 不給 --out 時把 JSON 當唯一輸出丟到 stdout：清單常被管線接走（jq、重定向），
+// 也避免在 TswgLib 倉庫裡留下一個未追蹤檔。狀態訊息一律走 stderr，才不會污染 stdout。
 static async Task DoVerInfo(IList<string> A, CT Ct){
 	var Opts = ParseOpts(A);
-	var Out = Opts.TryGetValue("out", out var O) ? O : (string)(CsxDir()/"manifest.json");
-	var BuildAt = MkIsoTime(DateTimeOffset.Now);
-	var Libs = await CollectLibs(BuildAt, Ct);
-	await WriteManifest(Out, Libs, Ct);
-	Echo($"已寫出 {Out}（{Libs.Count} 個庫）");
+	var GeneratedAt = MkIsoTime(DateTimeOffset.Now);
+	var Libs = await CollectLibs(Ct);
+	var Json = BuildManifestJson(Libs, GeneratedAt);
+	if(Opts.TryGetValue("out", out var Out)){
+		await WriteTextFile((Pth)Out, Json, Ct);
+		Console.Error.WriteLine($"已寫出 {Out}（{Libs.Count} 個庫）");
+	}else{
+		Console.Out.WriteLine(Json);
+	}
 }
 
 // 輸出 TswgLib 的源碼文件夾，不壓縮。
@@ -95,14 +101,14 @@ static async Task DoArchive(IList<string> A, CT Ct){
 	if(!Opts.TryGetValue("out", out var Out)){
 		throw new ArgumentException("Archive 需要 --out <目錄>");
 	}
-	var BuildAt = MkIsoTime(DateTimeOffset.Now);
-	var Libs = await CollectLibs(BuildAt, Ct);
+	var GeneratedAt = MkIsoTime(DateTimeOffset.Now);
+	var Libs = await CollectLibs(Ct);
 	var Root = (Pth)Out;
 	await Mkdir(Root, Ct);
 	foreach(var (Name, Dir) in LibDirs()){
 		await ExportRepo(Dir, Root/"TswgLib"/Name, Ct);
 	}
-	await WriteManifest(Root/"manifest.json", Libs, Ct);
+	await WriteManifest(Root/"manifest.json", Libs, Ct, GeneratedAt);
 	Echo($"已輸出 TswgLib 源碼到 {Root}/TswgLib（{Libs.Count} 個庫）");
 }
 
@@ -147,8 +153,8 @@ static async Task DoBundle(IList<string> A, CT Ct){
 		}
 	}
 
-	var BuildAt = MkIsoTime(DateTimeOffset.Now);
-	var Libs = await CollectLibs(BuildAt, Ct);
+	var GeneratedAt = MkIsoTime(DateTimeOffset.Now);
+	var Libs = await CollectLibs(Ct);
 	var Out = (Pth)OutRaw;
 	await Mkdir(Out, Ct);
 
@@ -162,7 +168,7 @@ static async Task DoBundle(IList<string> A, CT Ct){
 			await ExportRepo(Dir, Stage/"TswgLib"/Name, Ct);
 		}
 		var ManifestPath = Stage/"manifest.json";
-		await WriteManifest(ManifestPath, Libs, Ct, ProductName, ProductRepo, SemVer, BuildAt);
+		await WriteManifest(ManifestPath, Libs, Ct, GeneratedAt, ProductName, ProductRepo, SemVer);
 
 		var BaseNameNoExt = SemVer == "" ? $"{ProductName}-src" : $"{ProductName}-{SemVer}-src";
 		var TarPath = Out/(BaseNameNoExt+".tar.gz");
@@ -193,8 +199,11 @@ sealed class RepoInfo{
 	public bool IsDetached;
 	public string Commit = "";
 	public string Tag = "";
-	public bool Dirty;
+	// 閘門用的「工作區／索引與 HEAD 不一致」；只看未提交改動。
+	public bool HasUncommittedChanges;
 	public int ChangedFileCount;
+	// 清單用的完整判定：未提交、未推送、或遠端根本沒有這個分支，任一成立即 dirty。
+	public bool Dirty;
 	public bool HasUpstream;
 	public string? Upstream;
 	public int Ahead;
@@ -241,8 +250,12 @@ static RepoInfo ReadRepo(Pth Dir, bool AllowDiscover){
 		var WorkDir = Repo.Info.WorkingDirectory;
 		if(WorkDir != null){
 			Info.ChangedFileCount = CountChangedFiles(Repo, WorkDir);
-			Info.Dirty = Info.ChangedFileCount > 0;
+			Info.HasUncommittedChanges = Info.ChangedFileCount > 0;
 		}
+
+		// 清單的 Dirty 判定順序：先看遠端有沒有同名分支，再看 HEAD 是否已包含在
+		// 遠端分支裡，最後才看工作區。三條都只讀本地已有的遠端追蹤引用，不連網。
+		Info.Dirty = ComputeManifestDirty(Repo, Info, Origin, Tip);
 
 		// 上游資訊取自本地的遠端追蹤引用。腳本不連網，所以「落後」是相對上次 fetch 的結果。
 		if(!Info.IsDetached && Head.IsTracking && Head.TrackedBranch != null){
@@ -254,8 +267,39 @@ static RepoInfo ReadRepo(Pth Dir, bool AllowDiscover){
 		}
 	}catch(Exception Ex){
 		Info.Error = Ex.Message;
+		// 讀不出來的倉庫無法保證能靠 GitUrl + Branch + Commit 還原，保守標成 dirty。
+		Info.Dirty = true;
 	}
 	return Info;
+}
+
+// 清單的 Dirty：整體標準是「無法只靠 GitUrl + Branch + Commit 還原當時依賴的狀態」。
+// 判定完全只看本地已有的遠端追蹤引用，不 fetch、不連網。
+// 這會造成一種保守誤判：別臺機器推過、本地還沒 fetch 時，本地看到的 origin/<Branch>
+// 仍是舊的，於是會把其實已推送的提交標成 dirty。這是刻意接受的代價；
+// 要精確，應在生成清單前自行 fetch。
+static bool ComputeManifestDirty(Repository Repo, RepoInfo Info, Remote? Origin, Commit? Tip){
+	// 1. detached 或沒有分支名，無法指出要從哪個遠端分支還原。
+	if(Info.IsDetached || Info.Branch == "" || Tip == null){
+		return true;
+	}
+	// 2. 沒有 origin remote，連遠端位址都不完整。
+	if(Origin == null){
+		return true;
+	}
+	// 3. 遠端沒有同名分支：本地分支可能只存在這臺機器上。
+	var RemoteBranch = Repo.Branches["origin/"+Info.Branch];
+	if(RemoteBranch?.Tip == null){
+		return true;
+	}
+	// 4. HEAD 不是遠端分支的祖先，代表有提交沒推上去。
+	//    用合併基底判斷，不依賴本地有沒有設定 upstream：沒有 upstream 但遠端有分支，不算 dirty。
+	var MergeBase = Repo.ObjectDatabase.FindMergeBase(Tip, RemoteBranch.Tip);
+	if(MergeBase == null || MergeBase.Sha != Tip.Sha){
+		return true;
+	}
+	// 5. 最後才看工作區／索引：未追蹤也算，忽略檔與嵌套倉庫已在 CountChangedFiles 排除。
+	return Info.ChangedFileCount > 0;
 }
 
 // HEAD 上的標籤；多個標籤指向同一提交時按名稱排序取第一個，讓清單可重現。
@@ -305,7 +349,7 @@ static bool IsNestedRepo(string WorkDir, StatusEntry Entry){
 
 // 發版前的閘門：髒或沒推送就讓整次發版失敗。
 static void AssertRepoUsable(string Name, RepoInfo Info){
-	if(Info.Dirty){
+	if(Info.HasUncommittedChanges){
 		throw new InvalidOperationException($"{Name} 有未提交改動，不能發版：{Info.Dir}");
 	}
 	if(!Info.HasUpstream){
@@ -353,7 +397,7 @@ static List<(string Name, Pth Dir)> CheckDirs(string? Only){
 	return Ans;
 }
 
-static async Task<Dictionary<string, LibEntry>> CollectLibs(string BuildAt, CT Ct){
+static async Task<Dictionary<string, LibEntry>> CollectLibs(CT Ct){
 	var Ans = new Dictionary<string, LibEntry>(StringComparer.Ordinal);
 	foreach(var (Name, Dir) in LibDirs()){
 		var Info = ReadRepo(Dir, false);
@@ -365,19 +409,28 @@ static async Task<Dictionary<string, LibEntry>> CollectLibs(string BuildAt, CT C
 			Branch = Info.Branch,
 			Commit = Info.Commit,
 			Tag = Info.Tag == "" ? null : Info.Tag,
+			Dirty = Info.Dirty,
 			Packages = ReadPackages(Dir),
-			BuildAt = BuildAt,
 		};
 	}
 	return Ans;
 }
 
 // 一個庫倉可能含多個套件（如 CsErr 下有 CsErr 與 CsErr.Results），故列成數組。
+// 只收「能被別的專案引用」的專案，三條同時成立：
+//   1. 沒有 <OutputType>Exe</OutputType>；
+//   2. 沒有 <IsPackable>false</IsPackable>；
+//   3. 路徑不在 .Test / .Bench / .Sample / Samples 之下。
+// 這是依建置屬性與目錄慣例判斷，不是猜專案名稱；
+// 測試專案即使編成庫也不對外，可執行專案則根本不能被引用。
 // 套件名優先取 csproj 的 PackageId，其次 AssemblyName，最後用檔名。
 static List<string> ReadPackages(Pth RepoDir){
 	var Ans = new List<string>();
 	foreach(var F in EnumerateFiles(RepoDir, "*.csproj")){
 		var Text = File.ReadAllText(F);
+		if(IsExeProject(Text) || IsNotPackable(Text)){
+			continue;
+		}
 		var Name = Match(Text, "PackageId") ?? Match(Text, "AssemblyName") ?? Path.GetFileNameWithoutExtension(F);
 		if(Name != null && !Ans.Contains(Name)){
 			Ans.Add(Name);
@@ -385,6 +438,16 @@ static List<string> ReadPackages(Pth RepoDir){
 	}
 	Ans.Sort(StringComparer.Ordinal);
 	return Ans;
+}
+
+// 可執行專案不能被其他專案當庫引用，不算套件。
+static bool IsExeProject(string Text){
+	return string.Equals(Match(Text, "OutputType"), "Exe", StringComparison.OrdinalIgnoreCase);
+}
+
+// 專案自己宣告不打包時尊重它，即使它有 PackageId。
+static bool IsNotPackable(string Text){
+	return string.Equals(Match(Text, "IsPackable"), "false", StringComparison.OrdinalIgnoreCase);
 }
 
 static string? Match(string Text, string Tag){
@@ -398,9 +461,9 @@ static IEnumerable<string> EnumerateFiles(Pth Root, string Pattern){
 		if(Rel.Contains("/bin/") || Rel.Contains("/obj/") || Rel.StartsWith("bin/") || Rel.StartsWith("obj/")){
 			continue;
 		}
-		// 測試與示例專案不是對外發布的套件，不列進清單。
+		// 測試、基準與示例專案不是對外發布的套件；這裡先擋目錄，ReadPackages 再按建置屬性擋。
 		var Seg = Rel.Split('/');
-		if(Seg.Any(X => X.Contains(".Test") || X.Contains(".Sample") || X == "Samples")){
+		if(Seg.Any(X => X.Contains(".Test") || X.Contains(".Bench") || X.Contains(".Sample") || X == "Samples")){
 			continue;
 		}
 		yield return F;
@@ -490,8 +553,9 @@ sealed class LibEntry{
 	public string Commit{get;set;} = "";
 	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
 	public string? Tag{get;set;}
+	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+	public bool Dirty{get;set;}
 	public List<string> Packages{get;set;} = new();
-	public string BuildAt{get;set;} = "";
 }
 
 sealed class ProductEntry{
@@ -501,21 +565,23 @@ sealed class ProductEntry{
 	public string Commit{get;set;} = "";
 	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
 	public string? Tag{get;set;}
+	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+	public bool Dirty{get;set;}
 	public string SemVer{get;set;} = "";
-	public string BuildAt{get;set;} = "";
 }
 
 sealed class Manifest{
+	public string GeneratedAt{get;set;} = "";
 	public ProductEntry? Product{get;set;}
 	public Dictionary<string, LibEntry> TswgLib{get;set;} = new();
 }
 
-// 寫一份清單；有產品資訊時寫完整清單，否則只寫 TswgLib 段。
-static async Task WriteManifest(
-	Pth Path, Dictionary<string, LibEntry> Libs, CT Ct,
-	string? ProductName = null, RepoInfo? ProductRepo = null, string? SemVer = null, string? BuildAt = null
+// 產生清單 JSON；GeneratedAt 只在根目錄寫一次，有產品資訊時才寫 Product 段。
+static string BuildManifestJson(
+	Dictionary<string, LibEntry> Libs, string GeneratedAt,
+	string? ProductName = null, RepoInfo? ProductRepo = null, string? SemVer = null
 ){
-	var M = new Manifest{TswgLib = Libs};
+	var M = new Manifest{GeneratedAt = GeneratedAt, TswgLib = Libs};
 	if(ProductName != null && ProductRepo != null){
 		M.Product = new ProductEntry{
 			Dir = ProductName,
@@ -523,20 +589,32 @@ static async Task WriteManifest(
 			Branch = ProductRepo.Branch,
 			Commit = ProductRepo.Commit,
 			Tag = ProductRepo.Tag == "" ? null : ProductRepo.Tag,
+			Dirty = ProductRepo.Dirty,
 			SemVer = SemVer ?? "",
-			BuildAt = BuildAt ?? MkIsoTime(DateTimeOffset.Now),
 		};
 	}
-	var Json = JsonSerializer.Serialize(M, new JsonSerializerOptions{
+	return JsonSerializer.Serialize(M, new JsonSerializerOptions{
 		WriteIndented = true,
 		Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
 		DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
 	});
+}
+
+// 寫一份清單到檔案；目錄不存在就先建。
+static async Task WriteManifest(
+	Pth Path, Dictionary<string, LibEntry> Libs, CT Ct, string GeneratedAt,
+	string? ProductName = null, RepoInfo? ProductRepo = null, string? SemVer = null
+){
+	await WriteTextFile(Path, BuildManifestJson(Libs, GeneratedAt, ProductName, ProductRepo, SemVer), Ct);
+}
+
+// 寫文字檔；目錄不存在就先建，讓 --out 指到還不存在的子目錄也能用。
+static async Task WriteTextFile(Pth Path, string Text, CT Ct){
 	var Dir = DirName(Path);
 	if(!IsDir(Dir)){
 		await Mkdir(Dir, Ct);
 	}
-	await Write(Path, Json, Ct);
+	await Write(Path, Text, Ct);
 }
 
 // 時間統一帶時區；零時區輸出 Z，其餘輸出 ±HH:MM。
@@ -613,7 +691,7 @@ static Dictionary<string, string> ParseOpts(IList<string> A){
 }
 
 static void PrintUsage(){
-	Console.Error.WriteLine("用法：dotnet-script TswgLib.csx -- <命令> [參數]");
+	Console.Error.WriteLine("用法：dotnet-script TswgLib.csx <命令> [參數]");
 	Console.Error.WriteLine("  Check   [--lib <庫目錄名>] [--report-only]");
 	Console.Error.WriteLine("  VerInfo [--out <檔案>]");
 	Console.Error.WriteLine("  Archive --out <目錄>");
