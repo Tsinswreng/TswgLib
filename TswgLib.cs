@@ -244,6 +244,10 @@ sealed class SubmodPullPlan{
 	public bool Dirty;
 	public bool HeadChanged;
 	public string? Failure;
+	// 實際執行後的結果；併行階段只寫這裡，最後才按名稱排序印出。
+	public string? Result;
+	public string? Detail;
+	public string? StderrTail;
 }
 
 // .gitmodules 的一條；Name 是 section 名，Path 是 path 值。
@@ -297,10 +301,10 @@ static async Task DoSubmodPull(IList<string> A, CT Ct){
 	var Stage = Opts.ContainsKey("stage");
 	var Root = CsxDir();
 	var Entries = await ReadGitmodulesEntries(Root, Ct);
-	var Plans = PlanSubmodPull(Root, Entries);
-	PrintSubmodPullPlans(Root, Plans, DryRun, Stage);
+	var Plans = await PlanSubmodPull(Root, Entries, Ct);
 
 	if(DryRun){
+		PrintSubmodPullPlans(Root, Plans, true, Stage);
 		var Blocked = Plans.Count(P => P.Failure != null);
 		var Dirty = Plans.Count(P => P.Pull && P.Dirty && P.Failure == null);
 		Echo($"submod pull dry-run：待註冊 {Plans.Count(P => P.Register && P.Failure == null)}、"
@@ -317,58 +321,24 @@ static async Task DoSubmodPull(IList<string> A, CT Ct){
 }
 
 // 建立每個倉庫的計畫。這裡只讀狀態，不執行任何寫操作；真正的 git 寫入在 ExecuteSubmodPull。
-static List<SubmodPullPlan> PlanSubmodPull(Pth Root, Dictionary<string, GitmodulesEntry> Entries){
-	var Plans = new List<SubmodPullPlan>();
-	var Seen = new HashSet<string>(StringComparer.Ordinal);
+// 讀狀態用有界 helper 併行，單一倉庫的例外只記在它自己的計畫裡。
+static async Task<List<SubmodPullPlan>> PlanSubmodPull(
+	Pth Root, Dictionary<string, GitmodulesEntry> Entries, CT Ct
+){
+	var DirItems = LsDir(Root)
+		.Select(D => (Name: BaseName(D).ToString(), Dir: D))
+		.Where(X => !X.Name.StartsWith('.') && IsDir(X.Dir))
+		.OrderBy(X => X.Name, StringComparer.Ordinal)
+		.ToArray();
+	var Seen = DirItems
+		.Select(X => X.Name)
+		.ToHashSet(StringComparer.Ordinal);
 
-	foreach(var D in LsDir(Root).OrderBy(X => X.ToString(), StringComparer.Ordinal)){
-		var Name = BaseName(D).ToString();
-		if(Name.StartsWith('.')){
-			continue;
-		}
-		if(!IsDir(D)){
-			continue;
-		}
-		Seen.Add(Name);
-		Entries.TryGetValue(Name, out var Entry);
-		var Plan = new SubmodPullPlan{
-			Name = Name,
-			Path = Name,
-			Dir = D,
-			Branch = Entry?.Branch ?? "",
-		};
-		Plans.Add(Plan);
-
-		if(IsRepoRoot(D)){
-			var Info = ReadRepo(D, false);
-			Plan.Url = Info.GitUrl;
-			Plan.IsDetached = Info.IsDetached;
-			Plan.Dirty = Info.HasUncommittedChanges;
-			// detached 沒有當前分支，只能退回 .gitmodules 的 branch，再退回 master。
-			Plan.Branch = Info.Branch != "" ? Info.Branch : (Entry?.Branch ?? "master");
-			Plan.Register = Entry == null;
-			Plan.Pull = true;
-			if(Info.Error != null){
-				Plan.Failure = $"讀取失敗：{Info.Error}";
-			}else if(Plan.Url == ""){
-				Plan.Failure = "沒有 origin remote";
-			}
-			// 有未提交改動只擋 pull，不擋註冊；.gitmodules 仍要能補齊。
-			continue;
-		}
-
-		if(Entry == null){
-			Plan.Failure = IsEmptyDir(D)
-				? "空目錄且 .gitmodules 沒有條目，無法補註冊"
-				: "不是 git 倉庫";
-			continue;
-		}
-		if(IsEmptyDir(D)){
-			Plan.Init = true;
-		}else{
-			Plan.Failure = "目錄存在但不是 git 倉庫";
-		}
-	}
+	var Plans = (await MapBounded(
+		DirItems,
+		(D, Token) => Task.FromResult(PlanOneDir(D.Name, D.Dir, Entries)),
+		Ct
+	)).ToList();
 
 	// 目錄整個不存在的情況不會出現在 LsDir；從 .gitmodules 反過來找。
 	foreach(var Entry in Entries.Values.OrderBy(X => X.Name, StringComparer.Ordinal)){
@@ -389,6 +359,51 @@ static List<SubmodPullPlan> PlanSubmodPull(Pth Root, Dictionary<string, Gitmodul
 	}
 
 	return Plans.OrderBy(X => X.Name, StringComparer.Ordinal).ToList();
+}
+
+// 讀單一目錄的狀態，產生它的計畫；不 Echo，讓併行輸出不會交錯。
+static SubmodPullPlan PlanOneDir(string Name, Pth D, Dictionary<string, GitmodulesEntry> Entries){
+	Entries.TryGetValue(Name, out var Entry);
+	var Plan = new SubmodPullPlan{
+		Name = Name,
+		Path = Name,
+		Dir = D,
+		Branch = Entry?.Branch ?? "",
+	};
+	try{
+		if(IsRepoRoot(D)){
+			var Info = ReadRepo(D, false);
+			Plan.Url = Info.GitUrl;
+			Plan.IsDetached = Info.IsDetached;
+			Plan.Dirty = Info.HasUncommittedChanges;
+			// detached 沒有當前分支，只能退回 .gitmodules 的 branch，再退回 master。
+			Plan.Branch = Info.Branch != "" ? Info.Branch : (Entry?.Branch ?? "master");
+			Plan.Register = Entry == null;
+			Plan.Pull = true;
+			if(Info.Error != null){
+				Plan.Failure = $"讀取失敗：{Info.Error}";
+			}else if(Plan.Url == ""){
+				Plan.Failure = "沒有 origin remote";
+			}
+			// 有未提交改動只擋 pull，不擋註冊；.gitmodules 仍要能補齊。
+			return Plan;
+		}
+
+		if(Entry == null){
+			Plan.Failure = IsEmptyDir(D)
+				? "空目錄且 .gitmodules 沒有條目，無法補註冊"
+				: "不是 git 倉庫";
+			return Plan;
+		}
+		if(IsEmptyDir(D)){
+			Plan.Init = true;
+		}else{
+			Plan.Failure = "目錄存在但不是 git 倉庫";
+		}
+	}catch(Exception Ex){
+		Plan.Failure = $"讀取失敗：{Ex.Message}";
+	}
+	return Plan;
 }
 
 // 讀 .gitmodules 的所有條目；檔案不存在就是空表，不會為了讀取而建立它。
@@ -496,23 +511,25 @@ static void PrintSubmodPullPlans(Pth Root, List<SubmodPullPlan> Plans, bool DryR
 	}
 }
 
-// 實際執行 pull 計畫。單一倉庫失敗只記錄，不中斷其他倉庫。
+// 實際執行 pull 計畫。註冊／init／update／stage 序列，pull 有界併行；
+// 併行階段不 Echo，全部跑完後按目錄名排序統一印結果。
 static async Task ExecuteSubmodPull(Pth Root, List<SubmodPullPlan> Plans, bool Stage, CT Ct){
-	var Success = 0;
-	var Skipped = 0;
-	var Changed = 0;
 	var Staged = 0;
 	var GlobalFailed = false;
 
-	// 先補 .gitmodules；註冊失敗的倉庫不再往下做。
+	// 先補 .gitmodules；會寫同一個檔案，必須序列。
 	foreach(var P in Plans.Where(X => X.Register && X.Failure == null)){
 		var Ok = await RunGitStep(Root, ["config", "-f", ".gitmodules", $"submodule.{P.Name}.path", P.Path], Ct)
 			&& await RunGitStep(Root, ["config", "-f", ".gitmodules", $"submodule.{P.Name}.url", P.Url], Ct)
 			&& await RunGitStep(Root, ["config", "-f", ".gitmodules", $"submodule.{P.Name}.branch", P.Branch], Ct);
 		if(!Ok){
 			P.Failure = "寫入 .gitmodules 失敗";
+			P.Result = "失敗";
+			P.Detail = P.Failure;
 		}
 	}
+
+	// 只寫本地 .git/config，序列執行。
 	if(Plans.Any(X => X.Failure == null)){
 		if(!await RunGitStep(Root, ["submodule", "init"], Ct)){
 			GlobalFailed = true;
@@ -520,42 +537,43 @@ static async Task ExecuteSubmodPull(Pth Root, List<SubmodPullPlan> Plans, bool S
 		}
 	}
 
+	// 會動工作區與索引，且數量通常很少，序列執行。
 	foreach(var P in Plans.Where(X => X.Init && X.Failure == null)){
 		if(await RunGitStep(Root, ["submodule", "update", "--init", "--", P.Path], Ct)){
-			Success++;
+			P.Result = "成功";
+			P.Detail = "初始化完成";
 		}else{
 			P.Failure = "初始化失敗";
+			P.Result = "失敗";
+			P.Detail = P.Failure;
 		}
 	}
 
-	foreach(var P in Plans.Where(X => X.Pull && X.Failure == null)){
-		if(P.Dirty){
-			P.Failure = "有未提交改動，跳過（不 stash、不 reset）";
-			continue;
-		}
-		var Before = await GitHead(P.Dir, Ct);
-		if(P.IsDetached){
-			if(!await RunGitStep(P.Dir, ["checkout", P.Branch], Ct)){
-				P.Failure = "checkout 失敗";
-				continue;
-			}
-		}
-		if(!await RunGitStep(P.Dir, ["pull", "--ff-only", "origin", P.Branch], Ct)){
-			P.Failure = "pull 失敗（非 fast-forward 或遠端問題）";
-			continue;
-		}
-		var After = await GitHead(P.Dir, Ct);
-		P.HeadChanged = Before != "" && After != "" && Before != After;
-		if(P.HeadChanged){
-			Changed++;
-			Success++;
-			continue;
-		}
-		Skipped++;
-	}
+	// pull 是可併行的外部進程；每個倉庫的結果只寫自己的 Plan，不 Echo。
+	var PullPlans = Plans
+		.Where(X => X.Pull && X.Failure == null)
+		.OrderBy(X => X.Name, StringComparer.Ordinal)
+		.ToArray();
+	await MapBounded(
+		PullPlans,
+		async (P, Token) => {
+			await PullOne(P, Token);
+			return true;
+		},
+		Ct
+	);
+
+	var Success = Plans.Count(X => X.Result == "成功");
+	var Skipped = Plans.Count(X => X.Result == "跳過");
+	var Failed = Plans.Count(X => X.Result == "失敗" || X.Failure != null);
+	var Changed = Plans.Count(X => X.HeadChanged);
+
+	PrintSubmodPullResults(Plans);
+	Echo($"有 {Changed} 個子倉庫指標變了。");
 
 	if(Stage){
-		foreach(var P in Plans.Where(X => X.HeadChanged)){
+		// 會寫 TswgLib 的索引，序列執行。
+		foreach(var P in Plans.Where(X => X.HeadChanged && X.Result == "成功")){
 			if(await RunGitStep(Root, ["add", P.Path], Ct)){
 				Staged++;
 			}else{
@@ -563,16 +581,81 @@ static async Task ExecuteSubmodPull(Pth Root, List<SubmodPullPlan> Plans, bool S
 				Echo($"[失敗] stage {P.Name} 失敗");
 			}
 		}
-	}
-	Echo($"有 {Changed} 個子倉庫指標變了。");
-	if(Stage){
 		Echo($"已 stage {Staged} 個。");
 	}
-	var Failed = Plans.Count(X => X.Failure != null);
+
 	Echo($"submod pull 完成：成功 {Success}、跳過 {Skipped}、失敗 {Failed}。");
 	if(Failed > 0 || GlobalFailed){
 		Environment.ExitCode = 1;
 	}
+}
+
+// 單一倉庫的 pull；只讀寫自己的 Plan，不 Echo，讓併行輸出不會交錯。
+static async Task PullOne(SubmodPullPlan P, CT Ct){
+	try{
+		if(P.Dirty){
+			P.Failure = "有未提交改動，跳過（不 stash、不 reset）";
+			P.Result = "失敗";
+			P.Detail = P.Failure;
+			return;
+		}
+
+		var Before = await GitHead(P.Dir, Ct);
+		if(P.IsDetached){
+			var Checkout = await RunGit(P.Dir, ["checkout", P.Branch], Ct);
+			if(Checkout.Code != 0){
+				P.Failure = "checkout 失敗";
+				P.Result = "失敗";
+				P.Detail = P.Failure;
+				P.StderrTail = TailOf(Checkout.Stderr);
+				return;
+			}
+		}
+
+		var Pull = await RunGit(P.Dir, ["pull", "--ff-only", "origin", P.Branch], Ct);
+		if(Pull.Code != 0){
+			P.Failure = "pull 失敗（非 fast-forward 或遠端問題）";
+			P.Result = "失敗";
+			P.Detail = P.Failure;
+			P.StderrTail = TailOf(Pull.Stderr);
+			return;
+		}
+
+		var After = await GitHead(P.Dir, Ct);
+		if(Before == "" || After == ""){
+			P.Result = "成功";
+			P.Detail = "pull 成功（HEAD 無法比對，未判斷是否變更）";
+			return;
+		}
+		P.HeadChanged = Before != After;
+		P.Result = P.HeadChanged ? "成功" : "跳過";
+		P.Detail = P.HeadChanged
+			? $"HEAD {ShortSha(Before)} → {ShortSha(After)}"
+			: "已是最新";
+	}catch(Exception Ex){
+		P.Failure = Ex.Message;
+		P.Result = "失敗";
+		P.Detail = Ex.Message;
+	}
+}
+
+// 全部執行完後才印；按目錄名排序，避免併行輸出交錯。
+static void PrintSubmodPullResults(List<SubmodPullPlan> Plans){
+	foreach(var P in Plans.OrderBy(X => X.Name, StringComparer.Ordinal)){
+		var Status = P.Result ?? (P.Failure != null ? "失敗" : null);
+		if(Status == null){
+			continue;
+		}
+		var Detail = P.Detail ?? P.Failure;
+		Echo($"[{Status}] {P.Name}" + (string.IsNullOrWhiteSpace(Detail) ? "" : $"：{Detail}"));
+		if(!string.IsNullOrWhiteSpace(P.StderrTail)){
+			Echo("  ! " + P.StderrTail);
+		}
+	}
+}
+
+static string ShortSha(string Sha){
+	return Sha.Length > 7 ? Sha[..7] : Sha;
 }
 
 static (string Dir, Dictionary<string, string> Opts) ParseSubmodAddArgs(IList<string> A){
@@ -931,6 +1014,39 @@ static void AssertRepoUsable(string Name, RepoInfo Info){
 	}
 }
 
+// 有界併行檢查所有庫倉；全部跑完才彙總，避免只報第一個錯誤。
+static async Task AssertLibsUsable(IList<(string Name, Pth Dir)> Dirs, CT Ct){
+	var Results = await MapBounded(
+		Dirs,
+		(D, Token) => Task.FromResult(CheckOneLibUsable(D)),
+		Ct
+	);
+	var Failures = Results
+		.Where(X => X.Error != null)
+		.Select(X => X.Error!)
+		.ToArray();
+	if(Failures.Length > 0){
+		throw new InvalidOperationException("庫倉不合格：\n  " + string.Join("\n  ", Failures));
+	}
+}
+
+// 檢查單一庫倉；例外轉成字串，讓其他倉庫繼續檢查。
+static (string Name, string? Error) CheckOneLibUsable((string Name, Pth Dir) D){
+	try{
+		var Info = ReadRepo(D.Dir, false);
+		if(!Info.IsRepo){
+			return (D.Name, null);
+		}
+		if(Info.Error != null){
+			return (D.Name, $"{D.Name} 讀取失敗：{Info.Error}");
+		}
+		AssertRepoUsable(D.Name, Info);
+		return (D.Name, null);
+	}catch(Exception Ex){
+		return (D.Name, $"{D.Name}：{Ex.Message}");
+	}
+}
+
 // 目錄自己是不是倉庫根（.git 可為目錄或 worktree 用的檔案）。
 // 不用 Repository.Discover，否則 TswgLib 下一個普通子目錄會被外層 TswgLib 倉庫認領。
 static bool IsRepoRoot(Pth Dir){
@@ -1255,6 +1371,29 @@ static async Task ExportRepo(Pth Repo, Pth Dest, CT Ct){
 		if(IsFile(Tar)){
 			await Rm(Tar, Ct);
 		}
+	}
+}
+
+// 有界併行導出多個倉庫；全部跑完才彙總，任何一個失敗都帶上倉庫名。
+static async Task ExportReposBounded(IEnumerable<(string Name, Pth Repo, Pth Dest)> Items, CT Ct){
+	var Results = await MapBounded(
+		Items,
+		async (Item, Token) => {
+			try{
+				await ExportRepo(Item.Repo, Item.Dest, Token);
+				return (string?)null;
+			}catch(Exception Ex){
+				return $"{Item.Name}：{Ex.Message}";
+			}
+		},
+		Ct
+	);
+	var Failures = Results
+		.Where(X => X != null)
+		.Select(X => X!)
+		.ToArray();
+	if(Failures.Length > 0){
+		throw new InvalidOperationException("導出失敗：\n  " + string.Join("\n  ", Failures));
 	}
 }
 
