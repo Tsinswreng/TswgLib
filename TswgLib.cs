@@ -1,6 +1,10 @@
-#r "nuget: Tsinswreng.CsSh, 0.3.0-alpha"
-#r "nuget: LibGit2Sharp, 0.32.0"
+#:package Tsinswreng.CsSh@0.3.0-alpha
+#:package LibGit2Sharp@0.32.0
+// 腳本用不到 AOT 發布；關掉可一併消掉 JsonSerializer（執行期反射版）的
+// IL2026／IL3050 警告，免得有用戶以為這支腳本要 NativeAOT。
+#:property PublishAot=false
 #nullable enable
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -10,19 +14,23 @@ using Tsinswreng.CsSh;
 using static Tsinswreng.CsSh.ShGlobal;
 using CT = System.Threading.CancellationToken;
 
-// TswgLib 管理腳本。
+// TswgLib 管理腳本（.NET 10 file-based app）。
+//
+// 由 TswgLib.csx 改寫而來：#r "nuget: ..." 換成 #:package、dotnet-script 的全局 Args 換成 args、
+// CsxDir() 換成本檔的 ScriptDir()。後者是必要的：file-based app 的命令列裡只有使用者參數、
+// 沒有 .cs 檔名，CsxDir() 會退回當前目錄，從別的目錄執行就會認錯根目錄。
 //
 // 用途：把「這次建置用了哪些庫、哪個提交」記成一份可重建的清單，
 // 並按清單輸出源碼。
 // 本腳本只管 TswgLib 本身與「產品倉 + TswgLib」的合成，不碰任何遠端倉庫的寫操作。
 //
 // 用法（在本目錄或任何目錄執行都一樣，路徑以腳本所在目錄為準）：
-//   dotnet-script TswgLib.csx check [--lib <庫目錄名>] [--report-only]
-//   dotnet-script TswgLib.csx ver-info [--out <檔案>]
-//   dotnet-script TswgLib.csx archive --out <目錄>
-//   dotnet-script TswgLib.csx bundle --product <產品倉根目錄> --out <目錄> [--semver 0.1.0] [--skip-check]
-//   dotnet-script TswgLib.csx submod pull [--dry-run] [--stage]
-//   dotnet-script TswgLib.csx submod add <目錄> [--dry-run] [--no-stage] [--allow-unpushed]
+//   dotnet TswgLib.cs check [--lib <庫目錄名>] [--report-only]
+//   dotnet TswgLib.cs ver-info [--out <檔案>]
+//   dotnet TswgLib.cs archive --out <目錄>
+//   dotnet TswgLib.cs bundle --product <產品倉根目錄> --out <目錄> [--semver 0.1.0] [--skip-check]
+//   dotnet TswgLib.cs submod pull [--dry-run] [--stage]
+//   dotnet TswgLib.cs submod add <目錄> [--dry-run] [--no-stage] [--allow-unpushed]
 //
 // 各命令的產物：
 //   check     只檢查，不寫檔。分節列出分支、未提交改動、落後、讀取失敗與非倉庫目錄；
@@ -40,10 +48,8 @@ using CT = System.Threading.CancellationToken;
 
 CT Ct = default;
 
-// TswgLib 目錄就是本腳本所在目錄。
-var Here = CsxDir();
-var Cmd = Args.Count > 0 ? Args[0] : "Help";
-var Rest = Args.Skip(1).ToList();
+var Cmd = args.Length > 0 ? args[0] : "Help";
+var Rest = args.Skip(1).ToList();
 
 switch(Cmd){
 	case "check":
@@ -64,6 +70,23 @@ switch(Cmd){
 	default:
 		PrintUsage();
 		break;
+}
+
+// ── 路徑 ────────────────────────────────────────────────────
+
+// TswgLib 目錄就是本腳本所在目錄；不論從哪個目錄執行，根目錄都以腳本位置為準。
+// 這裡刻意不用 CsSh 的 CsxDir()：它靠命令列裡結尾是 .csx 的參數認腳本位置，
+// 而 file-based app 執行時命令列只有使用者參數（第 0 項是快取目錄裡的 exe），
+// CsxDir() 會退回當前目錄，從別的目錄執行就會把當前目錄誤當成 TswgLib。
+// 改用 CallerFilePath：編譯期就把本檔案的絕對路徑寫進預設參數，執行期直接得到腳本位置。
+static Pth ScriptDir([CallerFilePath] string SourcePath = ""){
+	var Dir = Path.GetDirectoryName(SourcePath);
+	if(string.IsNullOrEmpty(Dir)){
+		// 極端情況（來源路徑被編譯器抹掉）退回當前目錄，與 CsxDir() 的舊行為一致，
+		// 寧可照舊失敗也不要亂猜一個根目錄。
+		return Pwd();
+	}
+	return (Pth)Dir.Replace('\\', '/');
 }
 
 // ── 併行 ────────────────────────────────────────────────────
@@ -116,7 +139,7 @@ static async Task DoCheck(IList<string> A, CT Ct){
 		(D, Token) => Task.FromResult(ReadRepo(D.Dir, false)),
 		Ct
 	);
-	PrintCheckReport(CsxDir(), Infos, ReportOnly);
+	PrintCheckReport(ScriptDir(), Infos, ReportOnly);
 }
 
 // 寫一份只有 TswgLib 的版本清單。
@@ -230,34 +253,6 @@ static async Task DoBundle(IList<string> A, CT Ct){
 
 // ── submod ─────────────────────────────────────────────────
 
-// submod pull 的一個倉庫計畫。Register/Init/Pull 可同時成立（例如新倉庫既要註冊也要 pull）。
-sealed class SubmodPullPlan{
-	public string Name = "";
-	public string Path = "";
-	public Pth Dir;
-	public string Url = "";
-	public string Branch = "";
-	public bool Register;
-	public bool Init;
-	public bool Pull;
-	public bool IsDetached;
-	public bool Dirty;
-	public bool HeadChanged;
-	public string? Failure;
-	// 實際執行後的結果；併行階段只寫這裡，最後才按名稱排序印出。
-	public string? Result;
-	public string? Detail;
-	public string? StderrTail;
-}
-
-// .gitmodules 的一條；Name 是 section 名，Path 是 path 值。
-sealed class GitmodulesEntry{
-	public string Name = "";
-	public string Path = "";
-	public string Url = "";
-	public string Branch = "";
-}
-
 static async Task DoSubmod(IList<string> A, CT Ct){
 	if(A.Count == 0){
 		PrintSubmodUsage();
@@ -280,8 +275,8 @@ static async Task DoSubmod(IList<string> A, CT Ct){
 
 static void PrintSubmodUsage(){
 	Console.Error.WriteLine("用法：");
-	Console.Error.WriteLine("  dotnet-script TswgLib.csx submod pull [--dry-run] [--stage]");
-	Console.Error.WriteLine("  dotnet-script TswgLib.csx submod add <目錄> [--dry-run] [--no-stage] [--allow-unpushed]");
+	Console.Error.WriteLine("  dotnet TswgLib.cs submod pull [--dry-run] [--stage]");
+	Console.Error.WriteLine("  dotnet TswgLib.cs submod add <目錄> [--dry-run] [--no-stage] [--allow-unpushed]");
 }
 
 // submod 自己的旗標解析；位置參數只在 add 的專用解析器處理，不污染 ParseOpts。
@@ -299,7 +294,7 @@ static async Task DoSubmodPull(IList<string> A, CT Ct){
 	var Opts = ParseSubmodFlags(A, "submod pull", "dry-run", "stage");
 	var DryRun = Opts.ContainsKey("dry-run");
 	var Stage = Opts.ContainsKey("stage");
-	var Root = CsxDir();
+	var Root = ScriptDir();
 	var Entries = await ReadGitmodulesEntries(Root, Ct);
 	var Plans = await PlanSubmodPull(Root, Entries, Ct);
 
@@ -692,7 +687,7 @@ static async Task DoSubmodAdd(IList<string> A, CT Ct){
 	var NoStage = Opts.ContainsKey("no-stage");
 	var AllowUnpushed = Opts.ContainsKey("allow-unpushed");
 
-	var Root = CsxDir();
+	var Root = ScriptDir();
 	var Dir = ResolveSubmodDir(Root, DirArg);
 	var Name = BaseName(Dir).ToString();
 	if(Name == ""){
@@ -816,31 +811,6 @@ static string TailOf(string Text){
 }
 
 // ── 倉庫資訊 ────────────────────────────────────────────────
-
-// 一個倉庫的快照。IsRepo 為 false 表示目錄不是倉庫；
-// Error 非空表示打開或讀取時出錯，此時其餘欄位可能只填了一部分。
-sealed class RepoInfo{
-	public string Name = "";
-	public string Dir = "";
-	public bool IsRepo;
-	public string? Error;
-	public string GitUrl = "";
-	public string Branch = "";
-	public bool IsDetached;
-	public string Commit = "";
-	public string Tag = "";
-	// 閘門用的「工作區／索引與 HEAD 不一致」；只看未提交改動。
-	public bool HasUncommittedChanges;
-	public int ChangedFileCount;
-	// 清單用的完整判定：未提交、未推送、或遠端根本沒有這個分支，任一成立即 dirty。
-	public bool Dirty;
-	// HEAD 不在 origin/<Branch> 上，或根本沒有這個遠端分支。
-	public bool Unpushed;
-	public bool HasUpstream;
-	public string? Upstream;
-	public int Ahead;
-	public int? Behind;
-}
 
 // 讀取一個倉庫的來源與狀態。
 // AllowDiscover 為 true 時允許往上找倉庫根（產品路徑可能只是倉庫裡的一個子目錄）；
@@ -1073,7 +1043,7 @@ static List<(string Name, Pth Dir)> LibDirs(){
 // 非倉庫也列進來，報告裡才看得到「這裡放著的東西沒被版控」。
 static List<(string Name, Pth Dir)> CheckDirs(string? Only){
 	var Ans = new List<(string, Pth)>();
-	foreach(var D in LsDir(CsxDir()).OrderBy(X => X.ToString(), StringComparer.Ordinal)){
+	foreach(var D in LsDir(ScriptDir()).OrderBy(X => X.ToString(), StringComparer.Ordinal)){
 		var Name = BaseName(D).ToString();
 		if(Name.StartsWith('.')){
 			continue;
@@ -1267,35 +1237,6 @@ static void PrintSection(string Title, string[] Lines){
 
 // ── 輸出 ────────────────────────────────────────────────────
 
-sealed class LibEntry{
-	public string GitUrl{get;set;} = "";
-	public string Branch{get;set;} = "";
-	public string Commit{get;set;} = "";
-	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-	public string? Tag{get;set;}
-	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-	public bool Dirty{get;set;}
-	public List<string> Packages{get;set;} = new();
-}
-
-sealed class ProductEntry{
-	public string Dir{get;set;} = "";
-	public string GitUrl{get;set;} = "";
-	public string Branch{get;set;} = "";
-	public string Commit{get;set;} = "";
-	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-	public string? Tag{get;set;}
-	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-	public bool Dirty{get;set;}
-	public string SemVer{get;set;} = "";
-}
-
-sealed class Manifest{
-	public string GeneratedAt{get;set;} = "";
-	public ProductEntry? Product{get;set;}
-	public Dictionary<string, LibEntry> TswgLib{get;set;} = new();
-}
-
 // 產生清單 JSON；GeneratedAt 只在根目錄寫一次，有產品資訊時才寫 Product 段。
 static string BuildManifestJson(
 	Dictionary<string, LibEntry> Libs, string GeneratedAt,
@@ -1434,11 +1375,102 @@ static Dictionary<string, string> ParseOpts(IList<string> A){
 }
 
 static void PrintUsage(){
-	Console.Error.WriteLine("用法：dotnet-script TswgLib.csx <命令> [參數]");
+	Console.Error.WriteLine("用法：dotnet TswgLib.cs <命令> [參數]");
 	Console.Error.WriteLine("  check    [--lib <庫目錄名>] [--report-only]");
 	Console.Error.WriteLine("  ver-info [--out <檔案>]");
 	Console.Error.WriteLine("  archive  --out <目錄>");
 	Console.Error.WriteLine("  bundle   --product <產品倉根目錄> --out <目錄> [--semver 0.1.0] [--skip-check]");
 	Console.Error.WriteLine("  submod   pull [--dry-run] [--stage]");
 	Console.Error.WriteLine("  submod   add <目錄> [--dry-run] [--no-stage] [--allow-unpushed]");
+}
+
+// ── 資料型別 ────────────────────────────────────────────────
+//
+// 以下型別宣告必須放在檔案最後：file-based app 走的是頂級語句（top-level statements），
+// 頂級語句必須排在所有型別宣告之前（CS8803）。.csx 版允許型別穿插在語句中，
+// 這裡只是把宣告原樣搬到檔尾，語意不變。
+
+// submod pull 的一個倉庫計畫。Register/Init/Pull 可同時成立（例如新倉庫既要註冊也要 pull）。
+sealed class SubmodPullPlan{
+	public string Name = "";
+	public string Path = "";
+	public Pth Dir;
+	public string Url = "";
+	public string Branch = "";
+	public bool Register;
+	public bool Init;
+	public bool Pull;
+	public bool IsDetached;
+	public bool Dirty;
+	public bool HeadChanged;
+	public string? Failure;
+	// 實際執行後的結果；併行階段只寫這裡，最後才按名稱排序印出。
+	public string? Result;
+	public string? Detail;
+	public string? StderrTail;
+}
+
+// .gitmodules 的一條；Name 是 section 名，Path 是 path 值。
+sealed class GitmodulesEntry{
+	public string Name = "";
+	public string Path = "";
+	public string Url = "";
+	public string Branch = "";
+}
+
+// 一個倉庫的快照。IsRepo 為 false 表示目錄不是倉庫；
+// Error 非空表示打開或讀取時出錯，此時其餘欄位可能只填了一部分。
+sealed class RepoInfo{
+	public string Name = "";
+	public string Dir = "";
+	public bool IsRepo;
+	public string? Error;
+	public string GitUrl = "";
+	public string Branch = "";
+	public bool IsDetached;
+	public string Commit = "";
+	public string Tag = "";
+	// 閘門用的「工作區／索引與 HEAD 不一致」；只看未提交改動。
+	public bool HasUncommittedChanges;
+	public int ChangedFileCount;
+	// 清單用的完整判定：未提交、未推送、或遠端根本沒有這個分支，任一成立即 dirty。
+	public bool Dirty;
+	// HEAD 不在 origin/<Branch> 上，或根本沒有這個遠端分支。
+	public bool Unpushed;
+	public bool HasUpstream;
+	public string? Upstream;
+	public int Ahead;
+	public int? Behind;
+}
+
+// 清單裡一個庫的條目；Tag 與 Dirty 在「不需要」時從輸出裡省略。
+sealed class LibEntry{
+	public string GitUrl{get;set;} = "";
+	public string Branch{get;set;} = "";
+	public string Commit{get;set;} = "";
+	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+	public string? Tag{get;set;}
+	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+	public bool Dirty{get;set;}
+	public List<string> Packages{get;set;} = new();
+}
+
+// 清單裡產品倉的那一段；SemVer 是本輪發版自己指定的版本號，不是倉庫裡的標籤。
+sealed class ProductEntry{
+	public string Dir{get;set;} = "";
+	public string GitUrl{get;set;} = "";
+	public string Branch{get;set;} = "";
+	public string Commit{get;set;} = "";
+	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+	public string? Tag{get;set;}
+	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+	public bool Dirty{get;set;}
+	public string SemVer{get;set;} = "";
+}
+
+// 版本清單的根；TswgLib 段按目錄名排序後寫入，Product 段只有 bundle 才會有。
+sealed class Manifest{
+	public string GeneratedAt{get;set;} = "";
+	public ProductEntry? Product{get;set;}
+	public Dictionary<string, LibEntry> TswgLib{get;set;} = new();
 }
