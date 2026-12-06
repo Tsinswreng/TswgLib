@@ -28,7 +28,7 @@ using CT = System.Threading.CancellationToken;
 //   dotnet TswgLib.cs check [--lib <庫目錄名>] [--report-only]
 //   dotnet TswgLib.cs ver-info [--out <檔案>]
 //   dotnet TswgLib.cs archive --out <目錄>
-//   dotnet TswgLib.cs bundle --product <產品倉根目錄> --out <目錄> [--skip-check]
+//   dotnet TswgLib.cs bundle --product <產品倉根目錄> --out <目錄> [--product-manifest <檔案>] [--skip-check]
 //   dotnet TswgLib.cs submod pull [--dry-run] [--stage]
 //   dotnet TswgLib.cs submod add <目錄> [--dry-run] [--no-stage] [--allow-unpushed]
 //   dotnet TswgLib.cs submod sync -f
@@ -38,8 +38,8 @@ using CT = System.Threading.CancellationToken;
 //             有任何「髒 / 沒有上游 / 領先上游」就以退出碼 1 結束，當發版閘門用。
 //   ver-info  不給 --out 時把清單 JSON 印到 stdout（不寫檔）；給 --out 才寫檔。
 //   archive   輸出 <out>/TswgLib/<庫目錄>/... 與 <out>/manifest.json，不壓縮。
-//   bundle    輸出 <out>/<產品名>-<版本>-src.tar.gz 與同名 .manifest.json。
-//             壓縮包內是 <產品名>/、TswgLib/<庫目錄>/ 與 manifest.json，不含任何 .git。
+//   bundle    輸出 <out>/<產品名>-src.tar.gz（包外不另留清單）。
+//             壓縮包內是 <產品名>/、TswgLib/<庫目錄>/ 與 TswgLib/manifest.json，不含任何 .git。
 //   submod    管理 TswgLib 下的子倉庫；pull 同步、add 補註冊、sync 強制對齊遠端。
 //             pull 與 add 預設都會寫檔，先用 --dry-run 看計畫；sync 必須帶 -f，
 //             且會丟掉子倉的本地改動、未跟蹤檔案與本地未推送提交。
@@ -195,6 +195,9 @@ static async Task DoBundle(IList<string> A, CT Ct){
 	var Product = FullPath((Pth)ProductRaw);
 	var ProductName = BaseName(Product).ToString();
 	var SkipCheck = Opts.ContainsKey("skip-check");
+	// 產品自己的版本清單（可選）。給了就原封不動複製到包根，檔名帶產品名，
+	// 與本腳本自己那份 `manifest.json` 分開放，不合併。
+	var ProductManifest = Opts.TryGetValue("product-manifest", out var PmRaw) ? PmRaw : "";
 
 	if(!IsDir(Product)){
 		throw new DirectoryNotFoundException($"產品倉目錄不存在：{Product}");
@@ -234,8 +237,18 @@ static async Task DoBundle(IList<string> A, CT Ct){
 			.OrderBy(X => X.Name, StringComparer.Ordinal)
 			.Select(X => (Name: X.Name, Repo: X.Dir, Dest: Stage/"TswgLib"/X.Name)));
 		await ExportReposBounded(Exports, Ct);
-		var ManifestPath = Stage/"manifest.json";
+		// 清單只放 `TswgLib/` 底下：它所描述的就是那一堆庫，放在那裡最自然；
+		// 包根不再放一份，也不另外輸出到包外。
+		var ManifestPath = Stage/"TswgLib"/"manifest.json";
 		await WriteManifest(ManifestPath, Libs, Ct, GeneratedAt, ProductName, ProductRepo);
+
+		// 產品自己的版本清單原封不動放進包根：內容不改，檔名帶產品名以免與上面那份撞名。
+		if(ProductManifest != ""){
+			if(!IsFile((Pth)ProductManifest)){
+				throw new FileNotFoundException($"找不到產品版本清單：{ProductManifest}", ProductManifest);
+			}
+			await Cp((Pth)ProductManifest, Stage/(ProductName+".manifest.json"), Ct);
+		}
 
 		// 檔名不帶版本號：語義版本是產品自己的事，這份源碼包的識別靠提交。
 		var BaseNameNoExt = $"{ProductName}-src";
@@ -245,9 +258,8 @@ static async Task DoBundle(IList<string> A, CT Ct){
 		if(!R.IsSuccess){
 			throw new InvalidOperationException($"tar 失敗，退出碼 {R.ExitCode}");
 		}
-		await Cp(ManifestPath, Out/(BaseNameNoExt+".manifest.json"), Ct);
 		Echo($"已輸出 {TarPath}");
-		Echo($"清單 {Out/(BaseNameNoExt+".manifest.json")}");
+		Echo($"清單在包內的 TswgLib/manifest.json");
 	}finally{
 		await Rm(Stage, Ct);
 	}
@@ -1578,7 +1590,7 @@ static void PrintUsage(){
 	Console.Error.WriteLine("  check    [--lib <庫目錄名>] [--report-only]");
 	Console.Error.WriteLine("  ver-info [--out <檔案>]");
 	Console.Error.WriteLine("  archive  --out <目錄>");
-	Console.Error.WriteLine("  bundle   --product <產品倉根目錄> --out <目錄> [--skip-check]");
+	Console.Error.WriteLine("  bundle   --product <產品倉根目錄> --out <目錄> [--product-manifest <檔案>] [--skip-check]");
 	Console.Error.WriteLine("  submod   pull [--dry-run] [--stage]");
 	Console.Error.WriteLine("  submod   add <目錄> [--dry-run] [--no-stage] [--allow-unpushed]");
 	Console.Error.WriteLine("  submod   sync -f");
