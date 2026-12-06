@@ -28,7 +28,7 @@ using CT = System.Threading.CancellationToken;
 //   dotnet TswgLib.cs check [--lib <庫目錄名>] [--report-only]
 //   dotnet TswgLib.cs ver-info [--out <檔案>]
 //   dotnet TswgLib.cs archive --out <目錄>
-//   dotnet TswgLib.cs bundle --product <產品倉根目錄> --out <目錄> [--semver 0.1.0] [--skip-check]
+//   dotnet TswgLib.cs bundle --product <產品倉根目錄> --out <目錄> [--skip-check]
 //   dotnet TswgLib.cs submod pull [--dry-run] [--stage]
 //   dotnet TswgLib.cs submod add <目錄> [--dry-run] [--no-stage] [--allow-unpushed]
 //   dotnet TswgLib.cs submod sync -f
@@ -194,7 +194,6 @@ static async Task DoBundle(IList<string> A, CT Ct){
 	}
 	var Product = FullPath((Pth)ProductRaw);
 	var ProductName = BaseName(Product).ToString();
-	var SemVer = Opts.TryGetValue("semver", out var V) ? V : "";
 	var SkipCheck = Opts.ContainsKey("skip-check");
 
 	if(!IsDir(Product)){
@@ -236,9 +235,10 @@ static async Task DoBundle(IList<string> A, CT Ct){
 			.Select(X => (Name: X.Name, Repo: X.Dir, Dest: Stage/"TswgLib"/X.Name)));
 		await ExportReposBounded(Exports, Ct);
 		var ManifestPath = Stage/"manifest.json";
-		await WriteManifest(ManifestPath, Libs, Ct, GeneratedAt, ProductName, ProductRepo, SemVer);
+		await WriteManifest(ManifestPath, Libs, Ct, GeneratedAt, ProductName, ProductRepo);
 
-		var BaseNameNoExt = SemVer == "" ? $"{ProductName}-src" : $"{ProductName}-{SemVer}-src";
+		// 檔名不帶版本號：語義版本是產品自己的事，這份源碼包的識別靠提交。
+		var BaseNameNoExt = $"{ProductName}-src";
 		var TarPath = Out/(BaseNameNoExt+".tar.gz");
 		// -czf 直接產生 gzip；內容只有上面三個目錄與 manifest，沒有任何 .git。
 		var R = await TryCmd("tar", ["-czf", (string)TarPath, "-C", (string)Stage, "."]).Out(Ct);
@@ -1033,6 +1033,9 @@ static RepoInfo ReadRepo(Pth Dir, bool AllowDiscover){
 		// 分離頭部沒有分支名，清單裡留空；分支名只在有實際分支時才有意義。
 		Info.Branch = Info.IsDetached || Tip == null ? "" : Head.FriendlyName;
 		Info.Commit = Tip?.Sha ?? "";
+		// 提交時刻：清單裡除了「哪一份」，還要能看出「什麼時候的」。
+		// 用 committer 時間：rebase／cherry-pick 之後 author 時間可能還是原作者的舊時間。
+		Info.CommittedAt = Tip == null ? "" : MkIsoTime(Tip.Committer.When);
 		var Origin = Repo.Network.Remotes.FirstOrDefault(X => X.Name == "origin");
 		Info.GitUrl = NormalizeGitUrl(Origin?.Url ?? "");
 		Info.Tag = FindHeadTag(Repo);
@@ -1287,6 +1290,7 @@ static (string Name, LibEntry? Entry, string? Error) CollectOneLib((string Name,
 			GitUrl = Info.GitUrl,
 			Branch = Info.Branch,
 			Commit = Info.Commit,
+			CommittedAt = Info.CommittedAt,
 			Tag = Info.Tag == "" ? null : Info.Tag,
 			Dirty = Info.Dirty,
 			Packages = ReadPackages(D.Dir),
@@ -1430,7 +1434,7 @@ static void PrintSection(string Title, string[] Lines){
 // 產生清單 JSON；GeneratedAt 只在根目錄寫一次，有產品資訊時才寫 Product 段。
 static string BuildManifestJson(
 	Dictionary<string, LibEntry> Libs, string GeneratedAt,
-	string? ProductName = null, RepoInfo? ProductRepo = null, string? SemVer = null
+	string? ProductName = null, RepoInfo? ProductRepo = null
 ){
 	var M = new Manifest{GeneratedAt = GeneratedAt, TswgLib = Libs};
 	if(ProductName != null && ProductRepo != null){
@@ -1439,9 +1443,9 @@ static string BuildManifestJson(
 			GitUrl = ProductRepo.GitUrl,
 			Branch = ProductRepo.Branch,
 			Commit = ProductRepo.Commit,
+			CommittedAt = ProductRepo.CommittedAt,
 			Tag = ProductRepo.Tag == "" ? null : ProductRepo.Tag,
 			Dirty = ProductRepo.Dirty,
-			SemVer = SemVer ?? "",
 		};
 	}
 	return JsonSerializer.Serialize(M, new JsonSerializerOptions{
@@ -1454,9 +1458,9 @@ static string BuildManifestJson(
 // 寫一份清單到檔案；目錄不存在就先建。
 static async Task WriteManifest(
 	Pth Path, Dictionary<string, LibEntry> Libs, CT Ct, string GeneratedAt,
-	string? ProductName = null, RepoInfo? ProductRepo = null, string? SemVer = null
+	string? ProductName = null, RepoInfo? ProductRepo = null
 ){
-	await WriteTextFile(Path, BuildManifestJson(Libs, GeneratedAt, ProductName, ProductRepo, SemVer), Ct);
+	await WriteTextFile(Path, BuildManifestJson(Libs, GeneratedAt, ProductName, ProductRepo), Ct);
 }
 
 // 寫文字檔；目錄不存在就先建，讓 --out 指到還不存在的子目錄也能用。
@@ -1469,10 +1473,15 @@ static async Task WriteTextFile(Pth Path, string Text, CT Ct){
 }
 
 // 時間統一帶時區；零時區輸出 Z，其餘輸出 ±HH:MM。
+// *毫秒只在真的有值時才寫*：git 的提交時刻精確到秒，硬寫 `.000` 只是噪音；
+// 而 GeneratedAt 是當下時刻，有毫秒就保留。
 static string MkIsoTime(DateTimeOffset T){
+	var Pattern = T.Millisecond == 0
+		? "yyyy-MM-ddTHH:mm:ss"
+		: "yyyy-MM-ddTHH:mm:ss.fff";
 	return T.Offset == TimeSpan.Zero
-		? T.ToString("yyyy-MM-ddTHH:mm:ss.fff") + "Z"
-		: T.ToString("yyyy-MM-ddTHH:mm:ss.fffzzz");
+		? T.ToString(Pattern) + "Z"
+		: T.ToString(Pattern+"zzz");
 }
 
 // ── 導出 ────────────────────────────────────────────────────
@@ -1569,7 +1578,7 @@ static void PrintUsage(){
 	Console.Error.WriteLine("  check    [--lib <庫目錄名>] [--report-only]");
 	Console.Error.WriteLine("  ver-info [--out <檔案>]");
 	Console.Error.WriteLine("  archive  --out <目錄>");
-	Console.Error.WriteLine("  bundle   --product <產品倉根目錄> --out <目錄> [--semver 0.1.0] [--skip-check]");
+	Console.Error.WriteLine("  bundle   --product <產品倉根目錄> --out <目錄> [--skip-check]");
 	Console.Error.WriteLine("  submod   pull [--dry-run] [--stage]");
 	Console.Error.WriteLine("  submod   add <目錄> [--dry-run] [--no-stage] [--allow-unpushed]");
 	Console.Error.WriteLine("  submod   sync -f");
@@ -1635,6 +1644,9 @@ sealed class RepoInfo{
 	public string Branch = "";
 	public bool IsDetached;
 	public string Commit = "";
+	// 該提交的提交時刻（ISO 8601，帶時區偏移）。*與 Commit 成對*：
+	// 提交只說「哪一份」，時刻說「什麼時候的」。用 committer 時間。
+	public string CommittedAt = "";
 	public string Tag = "";
 	// 閘門用的「工作區／索引與 HEAD 不一致」；只看未提交改動。
 	public bool HasUncommittedChanges;
@@ -1654,6 +1666,8 @@ sealed class LibEntry{
 	public string GitUrl{get;set;} = "";
 	public string Branch{get;set;} = "";
 	public string Commit{get;set;} = "";
+	// 該提交的提交時刻（ISO 8601，帶時區偏移）；與 Commit 成對。
+	public string CommittedAt{get;set;} = "";
 	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
 	public string? Tag{get;set;}
 	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
@@ -1661,17 +1675,19 @@ sealed class LibEntry{
 	public List<string> Packages{get;set;} = new();
 }
 
-// 清單裡產品倉的那一段；SemVer 是本輪發版自己指定的版本號，不是倉庫裡的標籤。
+// 清單裡產品倉的那一段。
+// *語義版本不在這裡*：那是產品自己的事，記在產品目錄的 manifest 裡；
+// 這份清單只回答「用了哪一份代碼」，故只記提交與提交時刻。
 sealed class ProductEntry{
 	public string Dir{get;set;} = "";
 	public string GitUrl{get;set;} = "";
 	public string Branch{get;set;} = "";
 	public string Commit{get;set;} = "";
+	public string CommittedAt{get;set;} = "";
 	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
 	public string? Tag{get;set;}
 	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
 	public bool Dirty{get;set;}
-	public string SemVer{get;set;} = "";
 }
 
 // 版本清單的根；TswgLib 段按目錄名排序後寫入，Product 段只有 bundle 才會有。
