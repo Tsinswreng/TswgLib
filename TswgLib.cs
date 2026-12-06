@@ -31,6 +31,7 @@ using CT = System.Threading.CancellationToken;
 //   dotnet TswgLib.cs bundle --product <產品倉根目錄> --out <目錄> [--semver 0.1.0] [--skip-check]
 //   dotnet TswgLib.cs submod pull [--dry-run] [--stage]
 //   dotnet TswgLib.cs submod add <目錄> [--dry-run] [--no-stage] [--allow-unpushed]
+//   dotnet TswgLib.cs submod sync -f
 //
 // 各命令的產物：
 //   check     只檢查，不寫檔。分節列出分支、未提交改動、落後、讀取失敗與非倉庫目錄；
@@ -39,8 +40,9 @@ using CT = System.Threading.CancellationToken;
 //   archive   輸出 <out>/TswgLib/<庫目錄>/... 與 <out>/manifest.json，不壓縮。
 //   bundle    輸出 <out>/<產品名>-<版本>-src.tar.gz 與同名 .manifest.json。
 //             壓縮包內是 <產品名>/、TswgLib/<庫目錄>/ 與 manifest.json，不含任何 .git。
-//   submod    管理 TswgLib 下的子倉庫；pull 同步，add 補註冊。兩者預設都會寫檔，
-//             先用 --dry-run 看計畫。
+//   submod    管理 TswgLib 下的子倉庫；pull 同步、add 補註冊、sync 強制對齊遠端。
+//             pull 與 add 預設都會寫檔，先用 --dry-run 看計畫；sync 必須帶 -f，
+//             且會丟掉子倉的本地改動、未跟蹤檔案與本地未推送提交。
 //
 // 倉庫資訊一律經 LibGit2Sharp 讀取，不再靠解析 git 命令的輸出：
 // 文字輸出會隨 git 版本與 locale 變，而我們要的分支、上游、領先/落後、標籤
@@ -264,6 +266,9 @@ static async Task DoSubmod(IList<string> A, CT Ct){
 		case "pull":
 			await DoSubmodPull(Rest, Ct);
 			break;
+		case "sync":
+			await DoSubmodSync(Rest, Ct);
+			break;
 		case "add":
 			await DoSubmodAdd(Rest, Ct);
 			break;
@@ -277,6 +282,7 @@ static void PrintSubmodUsage(){
 	Console.Error.WriteLine("用法：");
 	Console.Error.WriteLine("  dotnet TswgLib.cs submod pull [--dry-run] [--stage]");
 	Console.Error.WriteLine("  dotnet TswgLib.cs submod add <目錄> [--dry-run] [--no-stage] [--allow-unpushed]");
+	Console.Error.WriteLine("  dotnet TswgLib.cs submod sync -f");
 }
 
 // submod 自己的旗標解析；位置參數只在 add 的專用解析器處理，不污染 ParseOpts。
@@ -646,6 +652,190 @@ static void PrintSubmodPullResults(List<SubmodPullPlan> Plans){
 		if(!string.IsNullOrWhiteSpace(P.StderrTail)){
 			Echo("  ! " + P.StderrTail);
 		}
+	}
+}
+
+// ── submod sync ─────────────────────────────────────────────
+
+// 把每個在 .gitmodules 有條目、且是 TswgLib 第一層倉庫根的子倉強制對齊 origin/<branch>。
+// 這是破壞性操作：只有明確帶 -f 才會往下走；缺少 -f 或參數不合法時，
+// 在讀取、改動任何倉庫之前就以退出碼 2 結束。
+static async Task DoSubmodSync(IList<string> A, CT Ct){
+	if(!TryParseSubmodSyncFlags(A, out var Force, out var ArgError)){
+		Console.Error.WriteLine($"錯誤：{ArgError}");
+		PrintSubmodUsage();
+		Environment.ExitCode = 2;
+		return;
+	}
+	if(!Force){
+		Console.Error.WriteLine("submod sync 會丟掉子倉的本地改動、未跟蹤檔案與本地未推送提交；必須加 -f 才會執行。");
+		Environment.ExitCode = 2;
+		return;
+	}
+
+	// 只從 .gitmodules 找目標；不掃描其他目錄，也不碰 TswgLib 自己。
+	var Root = ScriptDir();
+	var Entries = await ReadGitmodulesEntries(Root, Ct);
+	var Tasks = CollectSubmodSyncTasks(Root, Entries);
+	if(Tasks.Count == 0){
+		Echo("submod sync：沒有可同步的子倉（只處理 TswgLib 第一層、已存在且為倉庫根的目錄）。");
+		return;
+	}
+
+	// 各倉庫互不相干，交給有界 helper 併行；worker 只寫自己的 Task，不 Echo。
+	await MapBounded(
+		Tasks,
+		async (T, Token) => {
+			await SyncOneSubmod(T, Token);
+			return true;
+		},
+		Ct
+	);
+
+	// 全部跑完才統一輸出，避免多個 git 進程的訊息交錯。
+	PrintSubmodSyncResults(Tasks);
+	var Failed = Tasks.Count(X => X.Failure != null);
+	var Changed = Tasks.Count(X => X.Failure == null && X.Changed);
+	Echo($"submod sync 完成：成功 {Tasks.Count - Failed}、有變更 {Changed}、失敗 {Failed}。");
+	if(Failed > 0){
+		Environment.ExitCode = 1;
+	}
+}
+
+// sync 只認 -f。這裡刻意不用 ParseOpts：後者只認 --名，短旗標 -f 會被當成未知參數。
+static bool TryParseSubmodSyncFlags(IList<string> A, out bool Force, out string? Error){
+	Force = false;
+	Error = null;
+	foreach(var S in A){
+		if(S == "-f"){
+			Force = true;
+			continue;
+		}
+		Error = $"submod sync 不認識的參數：{S}（只接受 -f）";
+		return false;
+	}
+	return true;
+}
+
+// 從 .gitmodules 條目挑出可同步的目標。
+// 只收第一層、目錄存在且自己是倉庫根的路徑；巢狀路徑、缺失目錄與非倉庫一律跳過，
+// 因為 sync 不負責補註冊、初始化或修復。
+static List<SubmodSyncTask> CollectSubmodSyncTasks(Pth Root, Dictionary<string, GitmodulesEntry> Entries){
+	var Ans = new List<SubmodSyncTask>();
+	var Seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+	foreach(var Entry in Entries.Values.OrderBy(X => X.Name, StringComparer.Ordinal)){
+		var Dir = Root/Entry.Path;
+		// 只處理 TswgLib 的第一層目錄；path 指到巢狀目錄時不在本命令範圍。
+		if(!string.Equals((string)FullPath(DirName(Dir)), (string)FullPath(Root), StringComparison.OrdinalIgnoreCase)){
+			continue;
+		}
+		if(!IsDir(Dir) || !IsRepoRoot(Dir)){
+			continue;
+		}
+		// 多個 section 指到同一個目錄時只做一次，避免兩個 worker 同時改同一個倉庫。
+		if(!Seen.Add((string)FullPath(Dir))){
+			continue;
+		}
+		Ans.Add(new SubmodSyncTask{
+			Name = BaseName(Dir).ToString(),
+			Dir = Dir,
+			Branch = Entry.Branch,
+		});
+	}
+	return Ans;
+}
+
+// 單一子倉的同步流程；只讀寫自己的 Task，不 Echo，失敗也留在 Task 裡不往外拋。
+// 順序固定為 fetch → 決定分支 → 必要時 checkout → reset --hard → clean -fd；
+// 目的是讓工作區與遠端一個字都不差，所以未跟蹤檔案也一併清掉。
+static async Task SyncOneSubmod(SubmodSyncTask T, CT Ct){
+	try{
+		// 1. 先抓遠端。fetch 失敗就沒有可信的 origin/<branch> 可對齊。
+		var Fetch = await RunGit(T.Dir, ["fetch", "origin"], Ct);
+		if(Fetch.Code != 0){
+			T.Failure = SubmodSyncGitFailure("fetch origin", Fetch.Stderr, Fetch.Code);
+			return;
+		}
+
+		// 2. 目標分支：.gitmodules 優先；否則沿用當前分支；detached 且沒設定就算失敗。
+		var Current = await RunGit(T.Dir, ["symbolic-ref", "--quiet", "--short", "HEAD"], Ct);
+		var CurrentBranch = Current.Code == 0 ? Current.Stdout.Trim() : "";
+		var Target = T.Branch;
+		if(Target == ""){
+			if(CurrentBranch == ""){
+				T.Failure = "無法決定目標分支：.gitmodules 沒有 branch，且 HEAD 為 detached";
+				return;
+			}
+			Target = CurrentBranch;
+		}
+		T.Branch = Target;
+
+		// 3. 先記同步前的 HEAD；detached 或不在目標分支時先切過去。
+		T.BeforeSha = await GitHead(T.Dir, Ct);
+		if(CurrentBranch != Target){
+			// 本地已有同名分支就只切換；沒有才用 -B 從 origin/<branch> 建出來。
+			// 切換一律帶 -f：本命令的語義就是丟掉本地改動，而帶著未提交改動切分支
+			// git 本身會拒絕（目標分支上同一個檔案有不同的已跟蹤版本），
+			// 不帶 -f 就會在本該最需要它的情況（在別的分支上又髒）失敗。
+			var Local = await RunGit(T.Dir, ["show-ref", "--verify", "--quiet", $"refs/heads/{Target}"], Ct);
+			var Checkout = Local.Code == 0
+				? await RunGit(T.Dir, ["checkout", "-f", Target], Ct)
+				: await RunGit(T.Dir, ["checkout", "-f", "-B", Target, $"origin/{Target}"], Ct);
+			if(Checkout.Code != 0){
+				T.Failure = SubmodSyncGitFailure($"checkout {Target}", Checkout.Stderr, Checkout.Code);
+				return;
+			}
+		}
+
+		// 4. 提交與已跟蹤的工作區檔案都對齊遠端。
+		var Reset = await RunGit(T.Dir, ["reset", "--hard", $"origin/{Target}"], Ct);
+		if(Reset.Code != 0){
+			T.Failure = SubmodSyncGitFailure($"reset --hard origin/{Target}", Reset.Stderr, Reset.Code);
+			return;
+		}
+
+		// 5. 清掉未跟蹤檔案與未跟蹤目錄，工作區才算與遠端一致。
+		// 不加 -x：被 .gitignore 的建置產物（bin、obj）不算「與遠端不一致」，留著不影響建置。
+		// 不加第二個 -f：git clean 默認不刪由另一個 git 倉庫管理的目錄，
+		// 子倉裡獨立檢出的嵌套倉庫因此不會被連根刪掉。
+		var Clean = await RunGit(T.Dir, ["clean", "-fd"], Ct);
+		if(Clean.Code != 0){
+			T.Failure = SubmodSyncGitFailure("clean -fd", Clean.Stderr, Clean.Code);
+			return;
+		}
+
+		// 6. 記錄同步後的 HEAD；讀不到就當失敗，免得印出空 sha 讓人誤會。
+		T.AfterSha = await GitHead(T.Dir, Ct);
+		if(T.AfterSha == ""){
+			T.Failure = "reset 後無法讀取 HEAD";
+			return;
+		}
+		T.Changed = T.BeforeSha != T.AfterSha;
+	}catch(Exception Ex){
+		T.Failure = Ex.Message;
+	}
+}
+
+// 把 git 的 stderr 尾段併進失敗原因；只有退出碼、沒有訊息時也要看得懂。
+static string SubmodSyncGitFailure(string Action, string Stderr, int Code){
+	var Tail = TailOf(Stderr);
+	return Tail == ""
+		? $"{Action} 失敗（退出碼 {Code}）"
+		: $"{Action} 失敗：{Tail}";
+}
+
+// 全部跑完後才印；按目錄名排序，避免併行輸出交錯。
+static void PrintSubmodSyncResults(IList<SubmodSyncTask> Tasks){
+	foreach(var T in Tasks.OrderBy(X => X.Name, StringComparer.Ordinal)){
+		if(T.Failure != null){
+			Echo($"[失敗] {T.Name}：{T.Failure}");
+			continue;
+		}
+		var Before = T.BeforeSha == "" ? "-" : ShortSha(T.BeforeSha);
+		var After = ShortSha(T.AfterSha);
+		Echo(T.Changed
+			? $"[同步] {T.Name} {Before} → {After}"
+			: $"[同步] {T.Name} {Before} → {After}（已是遠端最新）");
 	}
 }
 
@@ -1382,6 +1572,7 @@ static void PrintUsage(){
 	Console.Error.WriteLine("  bundle   --product <產品倉根目錄> --out <目錄> [--semver 0.1.0] [--skip-check]");
 	Console.Error.WriteLine("  submod   pull [--dry-run] [--stage]");
 	Console.Error.WriteLine("  submod   add <目錄> [--dry-run] [--no-stage] [--allow-unpushed]");
+	Console.Error.WriteLine("  submod   sync -f");
 }
 
 // ── 資料型別 ────────────────────────────────────────────────
@@ -1408,6 +1599,21 @@ sealed class SubmodPullPlan{
 	public string? Result;
 	public string? Detail;
 	public string? StderrTail;
+}
+
+// submod sync 的一個子倉工作項。Dir 與 Name 由 .gitmodules 的 path 決定，
+// 併行階段只寫自己的欄位，全部跑完才按 Name 排序統一輸出。
+sealed class SubmodSyncTask{
+	public string Name = "";
+	public Pth Dir;
+	// 實際用來對齊的分支；.gitmodules 沒寫時會補成該倉的當前分支。
+	public string Branch = "";
+	public string BeforeSha = "";
+	public string AfterSha = "";
+	// BeforeSha 與 AfterSha 不同才為 true；相同時輸出會標「已是遠端最新」。
+	public bool Changed;
+	// 非空表示這個倉庫同步失敗；失敗不影響其他倉庫。
+	public string? Failure;
 }
 
 // .gitmodules 的一條；Name 是 section 名，Path 是 path 值。
