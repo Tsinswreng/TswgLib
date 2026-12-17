@@ -106,3 +106,7 @@
 	path = Jsonr
 	url = https://github.com/Tsinswreng/Jsonr
 	branch = master
+[submodule "CsVersion"]
+	path = CsVersion
+	url = https://github.com/Tsinswreng/CsVersion
+	branch = master
