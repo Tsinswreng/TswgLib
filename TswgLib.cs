@@ -3,6 +3,7 @@
 // 腳本用不到 AOT 發布；關掉可一併消掉 JsonSerializer（執行期反射版）的
 // IL2026／IL3050 警告，免得有用戶以為這支腳本要 NativeAOT。
 #:property PublishAot=false
+#:project CsVersion/proj/Tsinswreng.CsVersion/Tsinswreng.CsVersion.csproj
 #nullable enable
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -11,6 +12,11 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using LibGit2Sharp;
 using Tsinswreng.CsSh;
+using Tsinswreng.CsVersion.Git;
+using Tsinswreng.CsVersion.Json;
+using Tsinswreng.CsVersion.Protocol;
+using static Tsinswreng.CsVersion.Git.ToolRepoReader;
+using static Tsinswreng.CsVersion.Time.ToolTime;
 using static Tsinswreng.CsSh.ShGlobal;
 using CT = System.Threading.CancellationToken;
 
@@ -242,12 +248,14 @@ static async Task DoBundle(IList<string> A, CT Ct){
 		var ManifestPath = Stage/"TswgLib"/"manifest.json";
 		await WriteManifest(ManifestPath, Libs, Ct, GeneratedAt, ProductName, ProductRepo);
 
-		// 產品自己的版本清單原封不動放進包根：內容不改，檔名帶產品名以免與上面那份撞名。
+		// 產品自己的版本清單原封不動放進包根：內容不改，檔名就叫 `manifest.json`。
 		if(ProductManifest != ""){
 			if(!IsFile((Pth)ProductManifest)){
 				throw new FileNotFoundException($"找不到產品版本清單：{ProductManifest}", ProductManifest);
 			}
-			await Cp((Pth)ProductManifest, Stage/(ProductName+".manifest.json"), Ct);
+			// 產品清單在包根就叫 `manifest.json`：包根的這個名字留給產品，
+			// 本腳本自己那份在 `TswgLib/manifest.json`，兩份分開放。
+			await Cp((Pth)ProductManifest, Stage/"manifest.json", Ct);
 		}
 
 		// 檔名不帶版本號：語義版本是產品自己的事，這份源碼包的識別靠提交。
@@ -1017,167 +1025,14 @@ static string TailOf(string Text){
 // 讀取一個倉庫的來源與狀態。
 // AllowDiscover 為 true 時允許往上找倉庫根（產品路徑可能只是倉庫裡的一個子目錄）；
 // 為 false 時只認目錄自己帶 .git 的情況，避免把 TswgLib 的子目錄誤認成外層倉庫。
-static RepoInfo ReadRepo(Pth Dir, bool AllowDiscover){
-	var Info = new RepoInfo{
-		Name = BaseName(Dir).ToString(),
-		Dir = (string)Dir,
-	};
-	var OpenPath = (string)Dir;
-	if(AllowDiscover){
-		var Discovered = Repository.Discover(OpenPath);
-		if(Discovered == null){
-			return Info;
-		}
-		OpenPath = Discovered;
-	}else if(!IsRepoRoot(Dir)){
-		return Info;
-	}
-
-	// 能走到這裡就代表「這裡應該是個倉庫」；即使打開失敗也記成讀取失敗，
-	// 而不是誤報成「不是 git 倉庫」。
-	Info.IsRepo = true;
-	try{
-		using var Repo = new Repository(OpenPath);
-		var Head = Repo.Head;
-		var Tip = Head.Tip;
-
-		Info.IsDetached = Repo.Info.IsHeadDetached;
-		// 分離頭部沒有分支名，清單裡留空；分支名只在有實際分支時才有意義。
-		Info.Branch = Info.IsDetached || Tip == null ? "" : Head.FriendlyName;
-		Info.Commit = Tip?.Sha ?? "";
-		// 提交時刻：清單裡除了「哪一份」，還要能看出「什麼時候的」。
-		// 用 committer 時間：rebase／cherry-pick 之後 author 時間可能還是原作者的舊時間。
-		Info.CommittedAt = Tip == null ? "" : MkIsoTime(Tip.Committer.When);
-		var Origin = Repo.Network.Remotes.FirstOrDefault(X => X.Name == "origin");
-		Info.GitUrl = NormalizeGitUrl(Origin?.Url ?? "");
-		Info.Tag = FindHeadTag(Repo);
-
-		// 未提交改動的判定沿用 Sync.csx：索引裡的 gitlink 與工作區中的嵌套倉庫
-		// 都是別人的倉庫，父庫不為它們的狀態負責。
-		var WorkDir = Repo.Info.WorkingDirectory;
-		if(WorkDir != null){
-			Info.ChangedFileCount = CountChangedFiles(Repo, WorkDir);
-			Info.HasUncommittedChanges = Info.ChangedFileCount > 0;
-		}
-
-		// 清單的 Dirty 判定順序：先看遠端有沒有同名分支，再看 HEAD 是否已包含在
-		// 遠端分支裡，最後才看工作區。三條都只讀本地已有的遠端追蹤引用，不連網。
-		Info.Unpushed = !IsHeadPushed(Repo, Info.Branch, Tip);
-		Info.Dirty = ComputeManifestDirty(Repo, Info, Origin, Tip);
-
-		// 上游資訊取自本地的遠端追蹤引用。腳本不連網，所以「落後」是相對上次 fetch 的結果。
-		if(!Info.IsDetached && Head.IsTracking && Head.TrackedBranch != null){
-			Info.HasUpstream = true;
-			Info.Upstream = Head.TrackedBranch.FriendlyName;
-			var Details = Head.TrackingDetails;
-			Info.Ahead = Details.AheadBy ?? 0;
-			Info.Behind = Details.BehindBy;
-		}
-	}catch(Exception Ex){
-		Info.Error = Ex.Message;
-		// 讀不出來的倉庫無法保證能靠 GitUrl + Branch + Commit 還原，保守標成 dirty。
-		Info.Dirty = true;
-	}
-	return Info;
+// 實作在 CsVersion：那套判斷（Dirty／上游／嵌套倉庫）產品側也要用，只留一份。
+static RepoSnapshot ReadRepo(Pth Dir, bool AllowDiscover){
+	return ToolRepoReader.Read((string)Dir, AllowDiscover);
 }
 
-// 清單的 Dirty：整體標準是「無法只靠 GitUrl + Branch + Commit 還原當時依賴的狀態」。
-// 判定完全只看本地已有的遠端追蹤引用，不 fetch、不連網。
-// 這會造成一種保守誤判：別臺機器推過、本地還沒 fetch 時，本地看到的 origin/<Branch>
-// 仍是舊的，於是會把其實已推送的提交標成 dirty。這是刻意接受的代價；
-// 要精確，應在生成清單前自行 fetch。
-static bool ComputeManifestDirty(Repository Repo, RepoInfo Info, Remote? Origin, Commit? Tip){
-	// 1. detached 或沒有分支名，無法指出要從哪個遠端分支還原。
-	if(Info.IsDetached || Info.Branch == "" || Tip == null){
-		return true;
-	}
-	// 2. 沒有 origin remote，連遠端位址都不完整。
-	if(Origin == null){
-		return true;
-	}
-	// 3. 遠端沒有同名分支：本地分支可能只存在這臺機器上。
-	if(FindOriginBranch(Repo, Info.Branch)?.Tip == null){
-		return true;
-	}
-	// 4. HEAD 不是遠端分支的祖先，代表有提交沒推上去。
-	//    用合併基底判斷，不依賴本地有沒有設定 upstream：沒有 upstream 但遠端有分支，不算 dirty。
-	if(Info.Unpushed){
-		return true;
-	}
-	// 5. 最後才看工作區／索引：未追蹤也算，忽略檔與嵌套倉庫已在 CountChangedFiles 排除。
-	return Info.ChangedFileCount > 0;
-}
-
-// 找 origin 上的同名遠端分支；沒有就回 null。
-static Branch? FindOriginBranch(Repository Repo, string Branch){
-	if(Branch == ""){
-		return null;
-	}
-	return Repo.Branches["origin/"+Branch];
-}
-
-// HEAD 是否已經在 origin/<Branch> 上（含「HEAD 就是遠端分支」與「HEAD 是它的祖先」）。
-// 用合併基底判斷，不依賴本地有沒有設定 upstream。
-// 沒有遠端同名分支、沒有 HEAD、沒有 branch 名，一律視為未推送。
-static bool IsHeadPushed(Repository Repo, string Branch, Commit? Tip){
-	if(Tip == null){
-		return false;
-	}
-	var RemoteBranch = FindOriginBranch(Repo, Branch);
-	if(RemoteBranch?.Tip == null){
-		return false;
-	}
-	var MergeBase = Repo.ObjectDatabase.FindMergeBase(Tip, RemoteBranch.Tip);
-	return MergeBase != null && MergeBase.Sha == Tip.Sha;
-}
-
-// HEAD 上的標籤；多個標籤指向同一提交時按名稱排序取第一個，讓清單可重現。
-// PeeledTarget 對 annotated tag 也會解析到提交，故不必區分輕量標籤與附註標籤。
-static string FindHeadTag(Repository Repo){
-	var Sha = Repo.Head.Tip?.Sha;
-	if(Sha == null){
-		return "";
-	}
-	var Tag = Repo.Tags
-		.Where(X => X.PeeledTarget?.Sha == Sha)
-		.OrderBy(X => X.FriendlyName, StringComparer.Ordinal)
-		.FirstOrDefault();
-	return Tag?.FriendlyName ?? "";
-}
-
-// 未提交改動的檔案數。同一路徑只算一次（rename 可能在索引與工作區各出現一條），
-// 被忽略的條目不算（否則 bin、obj 會把結果全部染紅），
-// 再剔掉索引中的 gitlink 與工作區中的嵌套倉庫。
-static int CountChangedFiles(Repository Repo, string WorkDir){
-	var GitLinks = Repo.Index
-		.Where(I => I.Mode == Mode.GitLink)
-		.Select(I => I.Path.Replace('\\', '/'))
-		.ToHashSet(StringComparer.Ordinal);
-	var Status = Repo.RetrieveStatus(new StatusOptions{
-		IncludeUntracked = true,
-		RecurseUntrackedDirs = true,
-	});
-	return Status
-		.Where(E => E.State != FileStatus.Unaltered && (E.State & FileStatus.Ignored) == 0)
-		.Where(E => !GitLinks.Contains(E.FilePath.Replace('\\', '/')) && !IsNestedRepo(WorkDir, E))
-		.Select(E => E.FilePath)
-		.Distinct(StringComparer.Ordinal)
-		.Count();
-}
-
-// 判斷一條未跟蹤記錄是否就是某個獨立倉庫的根目錄。
-// 這種目錄屬於嵌套倉庫，不應算成父庫的改動。.git 可能是目錄，也可能是 worktree 用的檔案。
-static bool IsNestedRepo(string WorkDir, StatusEntry Entry){
-	if((Entry.State & FileStatus.NewInWorkdir) == 0){
-		return false;
-	}
-	var Dir = Path.Combine(WorkDir, Entry.FilePath);
-	return Directory.Exists(Dir)
-		&& (Directory.Exists(Path.Combine(Dir, ".git")) || File.Exists(Path.Combine(Dir, ".git")));
-}
 
 // 發版前的閘門：髒或沒推送就讓整次發版失敗。
-static void AssertRepoUsable(string Name, RepoInfo Info){
+static void AssertRepoUsable(string Name, RepoSnapshot Info){
 	if(Info.HasUncommittedChanges){
 		throw new InvalidOperationException($"{Name} 有未提交改動，不能發版：{Info.Dir}");
 	}
@@ -1222,13 +1077,6 @@ static (string Name, string? Error) CheckOneLibUsable((string Name, Pth Dir) D){
 	}
 }
 
-// 目錄自己是不是倉庫根（.git 可為目錄或 worktree 用的檔案）。
-// 不用 Repository.Discover，否則 TswgLib 下一個普通子目錄會被外層 TswgLib 倉庫認領。
-static bool IsRepoRoot(Pth Dir){
-	return IsDir(Dir/".git") || IsFile(Dir/".git");
-}
-
-// 空目錄判斷用 CsSh 的 Ls，連隱藏檔一起看；只有 .git 的空殼倉庫不算空。
 static bool IsEmptyDir(Pth Dir){
 	return !Ls(Dir).Any();
 }
@@ -1264,7 +1112,7 @@ static List<(string Name, Pth Dir)> CheckDirs(string? Only){
 	return Ans;
 }
 
-static async Task<Dictionary<string, LibEntry>> CollectLibs(CT Ct){
+static async Task<Dictionary<string, DtoVerLib>> CollectLibs(CT Ct){
 	// 先按目錄名排序，再併行讀；結果照輸入順序放回，字典插入順序才穩定。
 	var Dirs = LibDirs()
 		.OrderBy(X => X.Name, StringComparer.Ordinal)
@@ -1274,7 +1122,7 @@ static async Task<Dictionary<string, LibEntry>> CollectLibs(CT Ct){
 		(D, Token) => Task.FromResult(CollectOneLib(D)),
 		Ct
 	);
-	var Ans = new Dictionary<string, LibEntry>(StringComparer.Ordinal);
+	var Ans = new Dictionary<string, DtoVerLib>(StringComparer.Ordinal);
 	foreach(var Result in Results){
 		if(Result.Entry != null){
 			Ans[Result.Name] = Result.Entry;
@@ -1289,7 +1137,7 @@ static async Task<Dictionary<string, LibEntry>> CollectLibs(CT Ct){
 }
 
 // 讀一個庫的版本資訊與套件清單；例外收在回傳值裡，交給 CollectLibs 彙總。
-static (string Name, LibEntry? Entry, string? Error) CollectOneLib((string Name, Pth Dir) D){
+static (string Name, DtoVerLib? Entry, string? Error) CollectOneLib((string Name, Pth Dir) D){
 	try{
 		var Info = ReadRepo(D.Dir, false);
 		if(!Info.IsRepo){
@@ -1298,7 +1146,7 @@ static (string Name, LibEntry? Entry, string? Error) CollectOneLib((string Name,
 		if(Info.Error != null){
 			return (D.Name, null, Info.Error);
 		}
-		return (D.Name, new LibEntry{
+		return (D.Name, new DtoVerLib{
 			GitUrl = Info.GitUrl,
 			Branch = Info.Branch,
 			Commit = Info.Commit,
@@ -1369,7 +1217,7 @@ static IEnumerable<string> EnumerateFiles(Pth Root, string Pattern){
 // ── 檢查報告 ────────────────────────────────────────────────
 
 // 把檢查結果依問題分節印出；沒有內容的分節整節略過，避免輸出大量空標題。
-static void PrintCheckReport(Pth Root, RepoInfo[] States, bool ReportOnly){
+static void PrintCheckReport(Pth Root, RepoSnapshot[] States, bool ReportOnly){
 	var Repos = States.Where(S => S.IsRepo && S.Error == null).ToArray();
 	var NotRepos = States.Where(S => !S.IsRepo).ToArray();
 	var Failed = States.Where(S => S.Error != null).ToArray();
@@ -1445,12 +1293,12 @@ static void PrintSection(string Title, string[] Lines){
 
 // 產生清單 JSON；GeneratedAt 只在根目錄寫一次，有產品資訊時才寫 Product 段。
 static string BuildManifestJson(
-	Dictionary<string, LibEntry> Libs, string GeneratedAt,
-	string? ProductName = null, RepoInfo? ProductRepo = null
+	Dictionary<string, DtoVerLib> Libs, string GeneratedAt,
+	string? ProductName = null, RepoSnapshot? ProductRepo = null
 ){
-	var M = new Manifest{GeneratedAt = GeneratedAt, TswgLib = Libs};
+	var M = new DtoVerInfo{GeneratedAt = GeneratedAt, TswgLib = Libs};
 	if(ProductName != null && ProductRepo != null){
-		M.Product = new ProductEntry{
+		M.Product = new DtoVerProduct{
 			Dir = ProductName,
 			GitUrl = ProductRepo.GitUrl,
 			Branch = ProductRepo.Branch,
@@ -1460,17 +1308,15 @@ static string BuildManifestJson(
 			Dirty = ProductRepo.Dirty,
 		};
 	}
-	return JsonSerializer.Serialize(M, new JsonSerializerOptions{
-		WriteIndented = true,
-		Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-		DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-	});
+	// 選項與源生成解析器都來自 CsVersion：與產品、發版工具共用同一套，
+	// 免得各處各寫一份命名策略或忽略規則。
+	return JsonSerializer.Serialize(M, ToolJson.Options);
 }
 
 // 寫一份清單到檔案；目錄不存在就先建。
 static async Task WriteManifest(
-	Pth Path, Dictionary<string, LibEntry> Libs, CT Ct, string GeneratedAt,
-	string? ProductName = null, RepoInfo? ProductRepo = null
+	Pth Path, Dictionary<string, DtoVerLib> Libs, CT Ct, string GeneratedAt,
+	string? ProductName = null, RepoSnapshot? ProductRepo = null
 ){
 	await WriteTextFile(Path, BuildManifestJson(Libs, GeneratedAt, ProductName, ProductRepo), Ct);
 }
@@ -1482,18 +1328,6 @@ static async Task WriteTextFile(Pth Path, string Text, CT Ct){
 		await Mkdir(Dir, Ct);
 	}
 	await Write(Path, Text, Ct);
-}
-
-// 時間統一帶時區；零時區輸出 Z，其餘輸出 ±HH:MM。
-// *毫秒只在真的有值時才寫*：git 的提交時刻精確到秒，硬寫 `.000` 只是噪音；
-// 而 GeneratedAt 是當下時刻，有毫秒就保留。
-static string MkIsoTime(DateTimeOffset T){
-	var Pattern = T.Millisecond == 0
-		? "yyyy-MM-ddTHH:mm:ss"
-		: "yyyy-MM-ddTHH:mm:ss.fff";
-	return T.Offset == TimeSpan.Zero
-		? T.ToString(Pattern) + "Z"
-		: T.ToString(Pattern+"zzz");
 }
 
 // ── 導出 ────────────────────────────────────────────────────
@@ -1547,22 +1381,6 @@ static async Task ExportReposBounded(IEnumerable<(string Name, Pth Repo, Pth Des
 	if(Failures.Length > 0){
 		throw new InvalidOperationException("導出失敗：\n  " + string.Join("\n  ", Failures));
 	}
-}
-
-// https://github.com/owner/repo(.git) 與 git@github.com:owner/repo(.git) 統一成前者。
-static string NormalizeGitUrl(string Url){
-	var S = Url.Trim();
-	if(S.StartsWith("git@")){
-		var Rest = S.Substring(4);
-		var Idx = Rest.IndexOf(':');
-		if(Idx > 0){
-			S = "https://" + Rest.Substring(0, Idx) + "/" + Rest.Substring(Idx+1);
-		}
-	}
-	if(S.EndsWith(".git")){
-		S = S[..^4];
-	}
-	return S;
 }
 
 // ── 參數 ────────────────────────────────────────────────────
@@ -1645,66 +1463,3 @@ sealed class GitmodulesEntry{
 	public string Branch = "";
 }
 
-// 一個倉庫的快照。IsRepo 為 false 表示目錄不是倉庫；
-// Error 非空表示打開或讀取時出錯，此時其餘欄位可能只填了一部分。
-sealed class RepoInfo{
-	public string Name = "";
-	public string Dir = "";
-	public bool IsRepo;
-	public string? Error;
-	public string GitUrl = "";
-	public string Branch = "";
-	public bool IsDetached;
-	public string Commit = "";
-	// 該提交的提交時刻（ISO 8601，帶時區偏移）。*與 Commit 成對*：
-	// 提交只說「哪一份」，時刻說「什麼時候的」。用 committer 時間。
-	public string CommittedAt = "";
-	public string Tag = "";
-	// 閘門用的「工作區／索引與 HEAD 不一致」；只看未提交改動。
-	public bool HasUncommittedChanges;
-	public int ChangedFileCount;
-	// 清單用的完整判定：未提交、未推送、或遠端根本沒有這個分支，任一成立即 dirty。
-	public bool Dirty;
-	// HEAD 不在 origin/<Branch> 上，或根本沒有這個遠端分支。
-	public bool Unpushed;
-	public bool HasUpstream;
-	public string? Upstream;
-	public int Ahead;
-	public int? Behind;
-}
-
-// 清單裡一個庫的條目；Tag 與 Dirty 在「不需要」時從輸出裡省略。
-sealed class LibEntry{
-	public string GitUrl{get;set;} = "";
-	public string Branch{get;set;} = "";
-	public string Commit{get;set;} = "";
-	// 該提交的提交時刻（ISO 8601，帶時區偏移）；與 Commit 成對。
-	public string CommittedAt{get;set;} = "";
-	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-	public string? Tag{get;set;}
-	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-	public bool Dirty{get;set;}
-	public List<string> Packages{get;set;} = new();
-}
-
-// 清單裡產品倉的那一段。
-// *語義版本不在這裡*：那是產品自己的事，記在產品目錄的 manifest 裡；
-// 這份清單只回答「用了哪一份代碼」，故只記提交與提交時刻。
-sealed class ProductEntry{
-	public string Dir{get;set;} = "";
-	public string GitUrl{get;set;} = "";
-	public string Branch{get;set;} = "";
-	public string Commit{get;set;} = "";
-	public string CommittedAt{get;set;} = "";
-	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-	public string? Tag{get;set;}
-	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-	public bool Dirty{get;set;}
-}
-
-// 版本清單的根；TswgLib 段按目錄名排序後寫入，Product 段只有 bundle 才會有。
-sealed class Manifest{
-	public string GeneratedAt{get;set;} = "";
-	public ProductEntry? Product{get;set;}
-	public Dictionary<string, LibEntry> TswgLib{get;set;} = new();
-}
