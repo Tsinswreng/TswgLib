@@ -39,7 +39,7 @@ using CT = System.Threading.CancellationToken;
 //   ver-info  不給 --out 時把清單 JSON 印到 stdout（不寫檔）；給 --out 才寫檔。
 //   archive   輸出 <out>/TswgLib/<庫目錄>/... 與 <out>/manifest.json，不壓縮。
 //   bundle    輸出 <out>/<產品名>-src.tar.gz（包外不另留清單）。
-//             壓縮包內是 <產品名>/、TswgLib/<庫目錄>/ 與 TswgLib/manifest.json，不含任何 .git。
+//             壓縮包內是 <產品名>/、TswgLib/<庫目錄>/、產品清單 manifest.json 與 TswgLib/manifest.json，不含任何 .git。
 //   submod    管理 TswgLib 下的子倉庫；pull 同步、add 補註冊、sync 強制對齊遠端。
 //             pull 與 add 預設都會寫檔，先用 --dry-run 看計畫；sync 必須帶 -f，
 //             且會丟掉子倉的本地改動、未跟蹤檔案與本地未推送提交。
@@ -195,8 +195,8 @@ static async Task DoBundle(IList<string> A, CT Ct){
 	var Product = FullPath((Pth)ProductRaw);
 	var ProductName = BaseName(Product).ToString();
 	var SkipCheck = Opts.ContainsKey("skip-check");
-	// 產品自己的版本清單（可選）。給了就原封不動複製到包根，檔名帶產品名，
-	// 與本腳本自己那份 `manifest.json` 分開放，不合併。
+	// 產品自己的版本清單（可選）。給了就原封不動複製到包根，檔名就是 `manifest.json`；
+	// 本腳本自己那份在 `TswgLib/manifest.json`，兩份分開放，不合併。
 	var ProductManifest = Opts.TryGetValue("product-manifest", out var PmRaw) ? PmRaw : "";
 
 	if(!IsDir(Product)){
@@ -242,12 +242,13 @@ static async Task DoBundle(IList<string> A, CT Ct){
 		var ManifestPath = Stage/"TswgLib"/"manifest.json";
 		await WriteManifest(ManifestPath, Libs, Ct, GeneratedAt, ProductName, ProductRepo);
 
-		// 產品自己的版本清單原封不動放進包根：內容不改，檔名帶產品名以免與上面那份撞名。
+		// 產品自己的版本清單原封不動放進包根，檔名就是 `manifest.json`：
+		// 包根的這個名字是留給產品的，本腳本自己那份已經移到 `TswgLib/` 底下。
 		if(ProductManifest != ""){
 			if(!IsFile((Pth)ProductManifest)){
 				throw new FileNotFoundException($"找不到產品版本清單：{ProductManifest}", ProductManifest);
 			}
-			await Cp((Pth)ProductManifest, Stage/(ProductName+".manifest.json"), Ct);
+			await Cp((Pth)ProductManifest, Stage/"manifest.json", Ct);
 		}
 
 		// 檔名不帶版本號：語義版本是產品自己的事，這份源碼包的識別靠提交。

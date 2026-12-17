@@ -106,6 +106,10 @@
 	path = Jsonr
 	url = https://github.com/Tsinswreng/Jsonr
 	branch = master
+[submodule "CsVersion"]
+	path = CsVersion
+	url = https://github.com/Tsinswreng/CsVersion
+	branch = master
 [submodule "typst-scriptorium"]
 	path = typst-scriptorium
 	url = https://github.com/Tsinswreng/typst-scriptorium
