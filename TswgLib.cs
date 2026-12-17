@@ -40,8 +40,9 @@ using CT = System.Threading.CancellationToken;
 //   dotnet TswgLib.cs submod sync -f
 //
 // 各命令的產物：
-//   check     只檢查，不寫檔。分節列出分支、未提交改動、落後、讀取失敗與非倉庫目錄；
-//             有任何「髒 / 沒有上游 / 領先上游」就以退出碼 1 結束，當發版閘門用。
+//   check     只檢查，不寫檔。檢查 TswgLib 本身與其下第一層目錄；分節列出分支、未提交改動、
+//             落後、讀取失敗與非倉庫目錄；有任何「髒 / 沒有上游 / 領先上游」就以退出碼 1
+//             結束，當發版閘門用。
 //   ver-info  不給 --out 時把清單 JSON 印到 stdout（不寫檔）；給 --out 才寫檔。
 //   archive   輸出 <out>/TswgLib/<庫目錄>/... 與 <out>/manifest.json，不壓縮。
 //   bundle    輸出 <out>/<產品名>-src.tar.gz（包外不另留清單）。
@@ -130,7 +131,7 @@ static async Task<TOut[]> MapBounded<TIn, TOut>(
 
 // ── 命令實現 ────────────────────────────────────────────────
 
-// 逐個庫倉檢查，報告分成「分支 / 未提交改動 / 落後 / 讀取失敗 / 非倉庫」五節。
+// 檢查 TswgLib 本身與底下各倉，報告分成「分支 / 未提交改動 / 落後 / 讀取失敗 / 非倉庫」五節。
 // 閘門只看三件事：有未提交改動、沒有上游分支、領先上游；
 // 只落後或只在非 master 分支不算不合格，因為那不影響這次提交能不能被別人取到。
 // --report-only 只印報告、不設退出碼，等於原本 Sync.csx 的用法。
@@ -139,6 +140,11 @@ static async Task DoCheck(IList<string> A, CT Ct){
 	var Only = Opts.TryGetValue("lib", out var L) ? L : null;
 	var ReportOnly = Opts.ContainsKey("report-only");
 	var Dirs = CheckDirs(Only);
+	// TswgLib 本身也是一個 git 倉庫，發版閘門必須連它一起檢查；
+	// 放在最前面，讓報告先看到它。--lib 是只查指定庫的除錯入口，故不混入。
+	if(Only == null){
+		Dirs.Insert(0, (BaseName(ScriptDir()).ToString(), ScriptDir()));
+	}
 
 	// 每個倉庫各自開 Repository，狀態掃描是同步 IO，交給有界 helper；
 	// ReadRepo 自己吞掉單一倉庫的例外，個別損壞不會中斷整輪檢查。
@@ -1223,7 +1229,7 @@ static void PrintCheckReport(Pth Root, RepoSnapshot[] States, bool ReportOnly){
 	var Failed = States.Where(S => S.Error != null).ToArray();
 
 	Echo($"根目錄 {Root}");
-	Echo($"共 {States.Length} 個目錄，其中 {Repos.Length} 個是 git 倉庫");
+	Echo($"共 {States.Length} 個檢查目標，其中 {Repos.Length} 個是 git 倉庫");
 	Echo("");
 
 	// 非 master、分離頭部、沒有上游都放在同一節：對發版來說它們是同一類問題
@@ -1264,9 +1270,9 @@ static void PrintCheckReport(Pth Root, RepoSnapshot[] States, bool ReportOnly){
 	// 一個庫可能同時命中多類問題，不合格數按去重後的倉庫數算。
 	var GateFailures = Repos.Count(S => S.ChangedFileCount > 0 || !S.HasUpstream || S.Ahead > 0);
 	if(GateFailures == 0){
-		Echo("閘門：全部庫倉合格（沒有未提交改動、都有上游分支、都沒有領先上游）。");
+		Echo("閘門：全部倉庫合格（沒有未提交改動、都有上游分支、都沒有領先上游）。");
 	}else{
-		Echo($"閘門：{GateFailures} 個庫倉不合格（有未提交改動 / 沒有上游分支 / 領先上游）。");
+		Echo($"閘門：{GateFailures} 個倉庫不合格（有未提交改動 / 沒有上游分支 / 領先上游）。");
 		if(!ReportOnly){
 			Environment.ExitCode = 1;
 		}
