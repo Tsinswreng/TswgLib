@@ -110,3 +110,7 @@
 	path = CsVersion
 	url = https://github.com/Tsinswreng/CsVersion
 	branch = master
+[submodule "typst-scriptorium"]
+	path = typst-scriptorium
+	url = https://github.com/Tsinswreng/typst-scriptorium
+	branch = master
