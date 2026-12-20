@@ -196,6 +196,8 @@ static async Task DoArchive(IList<string> A, CT Ct){
 
 // 產品倉 + TswgLib 合成一份 tar.gz，並在旁寫一份完整版本清單。
 // 產品倉的目錄名用產品倉根目錄的名字；解開後 <產品名>/ 與 TswgLib/ 同級。
+// 默認不因工作區不乾淨或提交未推送而失敗，只在開始前警告並列出未提交文件；
+// --skip-check 可略過該警告（供已經自行輸出警告的包裝命令使用）。
 static async Task DoBundle(IList<string> A, CT Ct){
 	var Opts = ParseOpts(A);
 	if(!Opts.TryGetValue("product", out var ProductRaw)){
@@ -223,12 +225,18 @@ static async Task DoBundle(IList<string> A, CT Ct){
 	if(ProductRepo.Error != null){
 		throw new InvalidOperationException($"產品倉讀取失敗：{ProductRepo.Error}");
 	}
+	// 庫倉讀不出來時仍要失敗，這不是「工作區不乾淨」的警告，而是匯出源碼所需的前提。
+	var LibStates = ReadChildRepos((string)ScriptDir());
+	var LibErrors = LibStates.Where(X => X.Error != null).ToArray();
+	if(LibErrors.Length > 0){
+		throw new InvalidOperationException(
+			"庫倉讀取失敗：\n  " + string.Join("\n  ", LibErrors.Select(X => $"{X.Name}：{X.Error}")));
+	}
 	if(!SkipCheck){
-		AssertRepoUsable(ProductName, ProductRepo);
-		var LibDirsSorted = LibDirs()
-			.OrderBy(X => X.Name, StringComparer.Ordinal)
-			.ToArray();
-		await AssertLibsUsable(LibDirsSorted, Ct);
+		// 打包不再因工作區不乾淨或提交未推送而失敗；先警告並列出未提交文件，讓操作者自行決定。
+		var WarningStates = new List<RepoSnapshot>(LibStates.Count + 1){ ProductRepo };
+		WarningStates.AddRange(LibStates.Where(X => X.IsRepo));
+		ToolRepoWarning.Print(WarningStates);
 	}
 
 	var GeneratedAt = MkIsoTime(DateTimeOffset.Now);
@@ -1036,52 +1044,6 @@ static RepoSnapshot ReadRepo(Pth Dir, bool AllowDiscover){
 	return ToolRepoReader.Read((string)Dir, AllowDiscover);
 }
 
-
-// 發版前的閘門：髒或沒推送就讓整次發版失敗。
-static void AssertRepoUsable(string Name, RepoSnapshot Info){
-	if(Info.HasUncommittedChanges){
-		throw new InvalidOperationException($"{Name} 有未提交改動，不能發版：{Info.Dir}");
-	}
-	if(!Info.HasUpstream){
-		throw new InvalidOperationException($"{Name} 沒有遠端分支，別臺機器取不到這個提交：{Info.Dir}");
-	}
-	if(Info.Ahead > 0){
-		throw new InvalidOperationException($"{Name} 領先遠端 {Info.Ahead} 個提交，先推送再發版：{Info.Dir}");
-	}
-}
-
-// 有界併行檢查所有庫倉；全部跑完才彙總，避免只報第一個錯誤。
-static async Task AssertLibsUsable(IList<(string Name, Pth Dir)> Dirs, CT Ct){
-	var Results = await MapBounded(
-		Dirs,
-		(D, Token) => Task.FromResult(CheckOneLibUsable(D)),
-		Ct
-	);
-	var Failures = Results
-		.Where(X => X.Error != null)
-		.Select(X => X.Error!)
-		.ToArray();
-	if(Failures.Length > 0){
-		throw new InvalidOperationException("庫倉不合格：\n  " + string.Join("\n  ", Failures));
-	}
-}
-
-// 檢查單一庫倉；例外轉成字串，讓其他倉庫繼續檢查。
-static (string Name, string? Error) CheckOneLibUsable((string Name, Pth Dir) D){
-	try{
-		var Info = ReadRepo(D.Dir, false);
-		if(!Info.IsRepo){
-			return (D.Name, null);
-		}
-		if(Info.Error != null){
-			return (D.Name, $"{D.Name} 讀取失敗：{Info.Error}");
-		}
-		AssertRepoUsable(D.Name, Info);
-		return (D.Name, null);
-	}catch(Exception Ex){
-		return (D.Name, $"{D.Name}：{Ex.Message}");
-	}
-}
 
 static bool IsEmptyDir(Pth Dir){
 	return !Ls(Dir).Any();
