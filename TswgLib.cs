@@ -11,7 +11,8 @@ var CsVersion = Root/"CsVersion/proj/Tsinswreng.CsVersion/Tsinswreng.CsVersion.c
 if(!IsFile(CsVersion)){
 	await Exe("git", ["-C", (string)Root, "submodule", "update", "--init", "--", "CsVersion"], Ct);
 }
-var Result = await TryExe("dotnet", [(string)(Root/"TswgLib.Main.cs"), .. args], Ct);
+// 必須加 `--`：否則內層 dotnet 會把 `-f` 這類應用參數當成自己的選項。
+var Result = await TryExe("dotnet", [(string)(Root/"TswgLib.Main.cs"), "--", .. args], Ct);
 Environment.ExitCode = Result.ExitCode;
 
 static string OwnPath([CallerFilePath] string CallerPath = ""){
